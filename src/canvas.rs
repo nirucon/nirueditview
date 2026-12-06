@@ -19,9 +19,6 @@ fn blend(d: u32, color: u32, a: u32) -> u32 {
 }
 
 pub trait Draw {
-    /// A dashed one-pixel frame, the dashes `dash` pixels long: the rubber
-    /// band's edge, in the manner of old desktops.
-    fn dashed(&mut self, r: Rect, color: u32, dash: i32);
     /// Blend one pixel (clipped here).
     fn put(&mut self, x: i32, y: i32, color: u32, cov: f32);
     /// A soft-edged line through `points`, `width` pixels wide.
@@ -42,24 +39,6 @@ pub trait Draw {
 }
 
 impl Draw for Canvas {
-    fn dashed(&mut self, r: Rect, color: u32, dash: i32) {
-        let dash = dash.max(1);
-        let mut x = r.x;
-        while x < r.x + r.w {
-            let w = dash.min(r.x + r.w - x);
-            self.fill(Rect::new(x, r.y, w, 1), color);
-            self.fill(Rect::new(x, r.y + r.h - 1, w, 1), color);
-            x += 2 * dash;
-        }
-        let mut y = r.y;
-        while y < r.y + r.h {
-            let h = dash.min(r.y + r.h - y);
-            self.fill(Rect::new(r.x, y, 1, h), color);
-            self.fill(Rect::new(r.x + r.w - 1, y, 1, h), color);
-            y += 2 * dash;
-        }
-    }
-
     fn put(&mut self, x: i32, y: i32, color: u32, cov: f32) {
         if !self.clip().contains(x, y) {
             return;
