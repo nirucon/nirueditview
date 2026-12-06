@@ -30,6 +30,7 @@ form, P pages, Ctrl+S saves a copy. The original is kept unless you choose
 Ctrl+Shift+S (pictures).";
 
 fn main() -> ExitCode {
+    nirukit::app::init("nirueditview");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {

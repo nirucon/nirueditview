@@ -4,7 +4,7 @@
 //! another PDF and saved, all or a range, as a new file. Everything here
 //! starts when it is asked for; nothing is read when a PDF opens.
 use crate::app::{name_of, App, Ask, Doc, PageRaster, PdfDoc};
-use crate::canvas::Rect;
+use crate::canvas::{Draw, Rect};
 use crate::forms::{self, Kind};
 use crate::jobs::Job;
 use crate::pdfpages::{self, Plan};
@@ -833,7 +833,7 @@ impl App {
             for (r, cur) in rects {
                 if cur {
                     self.cv.tint(r, 0xff8a00, 130);
-                    self.cv.frame(r.inset(-1), 0xd05a00);
+                    self.cv.frame(r.inset(-1), 0xd05a00, 1);
                 } else {
                     self.cv.tint(r, 0xffd400, 110);
                 }
@@ -865,9 +865,9 @@ impl App {
                 }
                 self.cv
                     .tint(r, if f.read_only { 0x888888 } else { 0x2f6fdf }, 40);
-                self.cv.frame(r, if sel { mark } else { 0x7a9ad0 });
+                self.cv.frame(r, if sel { mark } else { 0x7a9ad0 }, 1);
                 if sel {
-                    self.cv.frame(r.inset(-1), mark);
+                    self.cv.frame(r.inset(-1), mark, 1);
                 }
                 if !f.changed {
                     continue;
@@ -951,7 +951,7 @@ impl App {
             let cell = Rect::new(x, y, cw, ch);
             if i == self.page_sel {
                 self.cv.fill(cell.inset(-4), p.selected);
-                self.cv.frame(cell.inset(-4), p.mark());
+                self.cv.frame(cell.inset(-4), p.mark(), 1);
             }
             let boxh = ch - size.height - 6;
             let key = (plan.files[s.src].clone(), s.page);
@@ -1011,7 +1011,7 @@ impl App {
                 color,
             );
         }
-        self.cv.reset_clip();
+        self.cv.unclip();
     }
 }
 

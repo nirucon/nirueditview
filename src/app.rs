@@ -379,14 +379,11 @@ pub struct App {
 impl App {
     pub fn new(paths: Vec<PathBuf>) -> Result<Self, String> {
         let x = X::open("NIRUEDITVIEW").map_err(|e| format!("no X display: {e}"))?;
-        let base = theme::config_home();
-        let name = x
-            .root_theme()
-            .unwrap_or_else(|| theme::configured_theme(&base));
-        let pal = theme::load(&base, &name);
-        let font_px = theme::configured_font_size(&base).unwrap_or(13.0);
-        let ui = Text::new(theme::configured_font_path(&base).as_deref())?;
-        let sans = Text::new_sans().or_else(|_| Text::new(None))?;
+        let kit = nirukit::theme::load(x.root_theme().as_deref());
+        let pal = theme::from_kit(&kit.palette);
+        let font_px = theme::configured_font_size(&nirukit::theme::config_home()).unwrap_or(13.0);
+        let ui = Text::new(kit.font_path.as_deref())?;
+        let sans = crate::text::sans().or_else(|_| Text::new(None))?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
@@ -632,7 +629,7 @@ impl App {
 
     pub fn view(&self) -> Rect {
         let b = self.bar_h();
-        Rect::new(0, b, self.cv.w, (self.cv.h - 2 * b).max(1))
+        Rect::new(0, b, self.cv.tile.w, (self.cv.tile.h - 2 * b).max(1))
     }
 
     /// Fit the picture or the page width, and centre.
@@ -1376,8 +1373,8 @@ impl App {
     /// The signature pad, drawn into a picture: dark ink, trimmed to the
     /// strokes, transparent around them.
     pub fn pad_rect(&self) -> Rect {
-        let (w, h) = (640.min(self.cv.w - 40), 240.min(self.cv.h - 120));
-        Rect::new((self.cv.w - w) / 2, (self.cv.h - h) / 2, w, h)
+        let (w, h) = (640.min(self.cv.tile.w - 40), 240.min(self.cv.tile.h - 120));
+        Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 2, w, h)
     }
 
     fn finish_pad(&mut self) {
@@ -1647,8 +1644,8 @@ impl App {
         match ev {
             Event::Expose(e) if e.count == 0 => self.dirty = true,
             Event::ConfigureNotify(e) if e.window == self.x.win => {
-                if e.width as i32 != self.cv.w || e.height as i32 != self.cv.h {
-                    self.cv.resize(e.width as i32, e.height as i32);
+                if e.width as i32 != self.cv.tile.w || e.height as i32 != self.cv.tile.h {
+                    self.cv = Canvas::new(e.width as i32, e.height as i32);
                     self.scaled = None;
                     self.refit();
                     self.dirty = true;
@@ -1680,7 +1677,7 @@ impl App {
             }
             Event::PropertyNotify(e) if e.atom == self.x.atoms.niruwm_theme => {
                 if let Some(name) = self.x.root_theme() {
-                    self.pal = theme::load(&theme::config_home(), &name);
+                    self.pal = theme::from_kit(&nirukit::theme::load(Some(&name)).palette);
                     self.dirty = true;
                 }
             }
@@ -2130,7 +2127,8 @@ impl App {
                     Doc::Pic(d) => d.image.clone(),
                     _ => return,
                 };
-                self.sans.draw_rgba(
+                crate::text::draw_rgba(
+                    &mut self.sans,
                     &mut img,
                     at.0 as i32,
                     at.1 as i32 - size.ascent / 2,

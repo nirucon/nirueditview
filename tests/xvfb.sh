@@ -8,6 +8,7 @@
 # remove, add a PDF, save, save a range) and filling in a form.
 # Needs Xvfb, xdotool, xclip, ffmpeg (ffprobe), poppler (pdftoppm, pdfinfo,
 # pdftotext) and python3. Usage: tests/xvfb.sh PATH/TO/nirueditview [SHOTS-DIR]
+# (XVFB_DISPLAY=N picks the display number).
 # Everything runs with HOME and every XDG folder in a temporary sandbox.
 set -eu
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -35,7 +36,7 @@ ffmpeg -loglevel error -f lavfi -i "color=c=blue:size=300x200" -frames:v 1 "$P/a
 python3 "$HERE/make-pdf.py" "$D/form.pdf"
 cp "$D/form.pdf" "$SB/original.pdf"
 
-D_NUM=$((60 + $$ % 20))
+D_NUM=${XVFB_DISPLAY:-$((60 + $$ % 20))}
 Xvfb ":$D_NUM" -screen 0 1280x900x24 -nolisten tcp >/dev/null 2>&1 &
 PIDS="$PIDS $!"
 export DISPLAY=:$D_NUM

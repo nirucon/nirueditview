@@ -211,16 +211,16 @@ impl X {
     pub fn present(&self, cv: &Canvas) {
         let bytes = cv.as_bytes();
         let max = self.c.maximum_request_bytes().saturating_sub(64).max(4096);
-        let row_bytes = cv.w as usize * 4;
+        let row_bytes = cv.tile.w as usize * 4;
         let rows = (max / row_bytes.max(1)).max(1);
         let mut y = 0usize;
-        while y < cv.h as usize {
-            let n = rows.min(cv.h as usize - y);
+        while y < cv.tile.h as usize {
+            let n = rows.min(cv.tile.h as usize - y);
             let _ = self.c.put_image(
                 ImageFormat::Z_PIXMAP,
                 self.win,
                 self.gc,
-                cv.w as u16,
+                cv.tile.w as u16,
                 n as u16,
                 0,
                 y as i16,

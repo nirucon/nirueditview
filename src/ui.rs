@@ -1,6 +1,6 @@
 //! Drawing: the picture or the pages, the bars, the gallery, the panels.
 use crate::app::{Adjust, App, Doc, Drag, Tool, INKS};
-use crate::canvas::Rect;
+use crate::canvas::{Draw, Rect};
 use crate::jobs::Job;
 use crate::{pdf, picture, theme};
 
@@ -52,13 +52,13 @@ const HELP: &[(&str, &str)] = &[
 impl App {
     pub fn draw(&mut self) {
         let p = self.pal;
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         let ground = if self.x.fullscreen || self.slides.is_some() {
             0x000000
         } else {
             theme::blend(p.background, 0x000000, 0.25)
         };
-        self.cv.reset_clip();
+        self.cv.unclip();
         self.cv.fill(Rect::new(0, 0, w, h), ground);
         if self.gallery {
             self.draw_gallery();
@@ -75,7 +75,7 @@ impl App {
                 }
                 Doc::Loading(_) => self.centred("…", p.muted),
             }
-            self.cv.reset_clip();
+            self.cv.unclip();
         }
         if self.bar_h() > 0 {
             self.draw_bars();
@@ -385,7 +385,7 @@ impl App {
             let cell = Rect::new(x, y, cw, ch);
             if i == self.index {
                 self.cv.fill(cell.inset(-4), p.selected);
-                self.cv.frame(cell.inset(-4), p.mark());
+                self.cv.frame(cell.inset(-4), p.mark(), 1);
             }
             let box_r = Rect::new(x, y, cw, cw);
             self.cv.fill(box_r, p.surface);
@@ -436,13 +436,13 @@ impl App {
                 color,
             );
         }
-        self.cv.reset_clip();
+        self.cv.unclip();
     }
 
     fn draw_bars(&mut self) {
         let p = self.pal;
         let b = self.bar_h();
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         let size = self.ui.size(self.font_px);
         let ty = (b - size.height) / 2;
         self.cv.fill(Rect::new(0, 0, w, b), p.background);
@@ -574,16 +574,16 @@ impl App {
     fn toast(&mut self, m: &str, err: bool) {
         let p = self.pal;
         let size = self.ui.size(self.font_px);
-        let m = self.ui.ellipsize(m, size, self.cv.w - 80);
+        let m = self.ui.ellipsize(m, size, self.cv.tile.w - 80);
         let tw = self.ui.width(&m, size);
         let r = Rect::new(
-            (self.cv.w - tw) / 2 - 12,
-            self.cv.h - size.height - 40,
+            (self.cv.tile.w - tw) / 2 - 12,
+            self.cv.tile.h - size.height - 40,
             tw + 24,
             size.height + 14,
         );
         self.cv.tint(r, p.background, 220);
-        self.cv.frame(r, p.border);
+        self.cv.frame(r, p.border, 1);
         self.ui.draw(
             &mut self.cv,
             r.x + 12,
@@ -601,7 +601,7 @@ impl App {
             theme::blend(p.background, 0x000000, 0.6),
         );
         self.cv.fill(r, p.background);
-        self.cv.frame(r, p.border);
+        self.cv.frame(r, p.border, 1);
         self.cv.fill(Rect::new(r.x, r.y, r.w, 2), p.mark());
     }
 
@@ -678,10 +678,10 @@ impl App {
             .map(|(_, v)| self.ui.width(v, size))
             .max()
             .unwrap_or(0)
-            .min(self.cv.w / 2);
+            .min(self.cv.tile.w / 2);
         let lh = size.height + 4;
         let r = Rect::new(
-            self.cv.w - kw - vw - 60,
+            self.cv.tile.w - kw - vw - 60,
             self.bar_h() + 12,
             kw + vw + 44,
             lines.len() as i32 * lh + 20,
@@ -717,7 +717,7 @@ impl App {
             .unwrap_or(0);
         // One column when it fits, else two, split at the blank line nearest
         // the middle.
-        let one = HELP.len() as i32 * lh + 50 <= self.cv.h - 20;
+        let one = HELP.len() as i32 * lh + 50 <= self.cv.tile.h - 20;
         let split = if one {
             HELP.len()
         } else {
@@ -733,9 +733,9 @@ impl App {
         };
         let col_w = kw + dw + 44;
         let rows = cols.iter().map(|c| c.len()).max().unwrap_or(0) as i32;
-        let w = (col_w * cols.len() as i32 + 16).min(self.cv.w - 20);
-        let h = (rows * lh + 50).min(self.cv.h - 20);
-        let r = Rect::new((self.cv.w - w) / 2, (self.cv.h - h) / 2, w, h);
+        let w = (col_w * cols.len() as i32 + 16).min(self.cv.tile.w - 20);
+        let h = (rows * lh + 50).min(self.cv.tile.h - 20);
+        let r = Rect::new((self.cv.tile.w - w) / 2, (self.cv.tile.h - h) / 2, w, h);
         self.panel(r);
         self.ui.draw(
             &mut self.cv,
@@ -761,7 +761,7 @@ impl App {
     fn draw_pad(&mut self) {
         let p = self.pal;
         let size = self.ui.size(self.font_px);
-        let (w, h) = (self.cv.w, self.cv.h);
+        let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         self.cv.tint(Rect::new(0, 0, w, h), 0x000000, 140);
         let r = self.pad_rect();
         let outer = Rect::new(

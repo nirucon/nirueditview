@@ -1,98 +1,48 @@
-//! A client-side framebuffer (0x00RRGGBB per pixel). Everything is drawn here
-//! and sent to the window in one copy, so a redraw never flickers.
+//! The window picture comes from NIRUKIT's canvas (0x00RRGGBB per pixel).
+//! NIRUEDITVIEW keeps one canvas the size of the window: the frame is
+//! drawn there and handed to the window in one go, so a redraw never
+//! flickers. What only this app draws (rubber bands, pen strokes, pictures
+//! over a checkerboard) is in [`Draw`].
+pub use nirukit::canvas::{Canvas, Rect};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
+/// Blend `color` with coverage 0..=255 into one pixel.
+#[inline]
+fn blend(d: u32, color: u32, a: u32) -> u32 {
+    if a >= 255 {
+        return color;
+    }
+    let inv = 255 - a;
+    let ch = |s: u32, d: u32| (s * a + d * inv + 127) / 255;
+    (ch((color >> 16) & 0xff, (d >> 16) & 0xff) << 16)
+        | (ch((color >> 8) & 0xff, (d >> 8) & 0xff) << 8)
+        | ch(color & 0xff, d & 0xff)
 }
 
-impl Rect {
-    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
-        Self { x, y, w, h }
-    }
-    pub fn contains(&self, px: i32, py: i32) -> bool {
-        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
-    }
-    pub fn intersect(&self, o: &Rect) -> Rect {
-        let x0 = self.x.max(o.x);
-        let y0 = self.y.max(o.y);
-        let x1 = (self.x + self.w).min(o.x + o.w);
-        let y1 = (self.y + self.h).min(o.y + o.h);
-        Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
-    }
-    pub fn inset(&self, d: i32) -> Rect {
-        Rect::new(
-            self.x + d,
-            self.y + d,
-            (self.w - 2 * d).max(0),
-            (self.h - 2 * d).max(0),
-        )
-    }
-}
-
-pub struct Canvas {
-    pub w: i32,
-    pub h: i32,
-    pub px: Vec<u32>,
-    clip: Rect,
-}
-
-impl Canvas {
-    pub fn new(w: i32, h: i32) -> Self {
-        let w = w.max(1);
-        let h = h.max(1);
-        Self {
-            w,
-            h,
-            px: vec![0; (w * h) as usize],
-            clip: Rect::new(0, 0, w, h),
-        }
-    }
-
-    pub fn resize(&mut self, w: i32, h: i32) {
-        let w = w.max(1);
-        let h = h.max(1);
-        if w != self.w || h != self.h {
-            self.w = w;
-            self.h = h;
-            self.px = vec![0; (w * h) as usize];
-        }
-        self.clip = Rect::new(0, 0, w, h);
-    }
-
-    pub fn set_clip(&mut self, r: Rect) {
-        self.clip = r.intersect(&Rect::new(0, 0, self.w, self.h));
-    }
-
-    pub fn reset_clip(&mut self) {
-        self.clip = Rect::new(0, 0, self.w, self.h);
-    }
-
-    pub fn fill(&mut self, r: Rect, color: u32) {
-        let r = r.intersect(&self.clip);
-        if r.w <= 0 || r.h <= 0 {
-            return;
-        }
-        for y in r.y..r.y + r.h {
-            let row = (y * self.w) as usize;
-            self.px[row + r.x as usize..row + (r.x + r.w) as usize].fill(color);
-        }
-    }
-
-    /// A one pixel frame inside `r`.
-    pub fn frame(&mut self, r: Rect, color: u32) {
-        self.fill(Rect::new(r.x, r.y, r.w, 1), color);
-        self.fill(Rect::new(r.x, r.y + r.h - 1, r.w, 1), color);
-        self.fill(Rect::new(r.x, r.y, 1, r.h), color);
-        self.fill(Rect::new(r.x + r.w - 1, r.y, 1, r.h), color);
-    }
-
+pub trait Draw {
     /// A dashed one-pixel frame, the dashes `dash` pixels long: the rubber
     /// band's edge, in the manner of old desktops.
-    pub fn dashed(&mut self, r: Rect, color: u32, dash: i32) {
+    fn dashed(&mut self, r: Rect, color: u32, dash: i32);
+    /// Blend one pixel (clipped here).
+    fn put(&mut self, x: i32, y: i32, color: u32, cov: f32);
+    /// A soft-edged line through `points`, `width` pixels wide.
+    fn stroke(&mut self, points: &[(f64, f64)], color: u32, width: f64);
+    /// Pixels 0xAARRGGBB (`stride` per row) at (x, y), over a checkerboard
+    /// where they are transparent.
+    #[allow(clippy::too_many_arguments)]
+    fn picture(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        px: &[u32],
+        stride: usize,
+        checker: (u32, u32),
+    );
+}
+
+impl Draw for Canvas {
+    fn dashed(&mut self, r: Rect, color: u32, dash: i32) {
         let dash = dash.max(1);
         let mut x = r.x;
         while x < r.x + r.w {
@@ -110,59 +60,21 @@ impl Canvas {
         }
     }
 
-    /// Blend `color` with coverage 0..=255 at one pixel (already clipped).
-    #[inline]
-    fn blend_at(&mut self, i: usize, color: u32, a: u32) {
+    fn put(&mut self, x: i32, y: i32, color: u32, cov: f32) {
+        if !self.clip().contains(x, y) {
+            return;
+        }
+        let a = (cov.clamp(0.0, 1.0) * 255.0) as u32;
         if a == 0 {
             return;
         }
-        if a >= 255 {
-            self.px[i] = color;
-            return;
-        }
-        let d = self.px[i];
-        let inv = 255 - a;
-        let ch = |s: u32, d: u32| (s * a + d * inv + 127) / 255;
-        self.px[i] = (ch((color >> 16) & 0xff, (d >> 16) & 0xff) << 16)
-            | (ch((color >> 8) & 0xff, (d >> 8) & 0xff) << 8)
-            | ch(color & 0xff, d & 0xff);
+        let t = self.tile;
+        let i = ((y - t.y) * t.w + (x - t.x)) as usize;
+        let px = self.px();
+        px[i] = blend(px[i], color, a);
     }
 
-    /// Draw a coverage mask (one byte per pixel) in `color` at (x, y).
-    pub fn mask(&mut self, x: i32, y: i32, w: i32, h: i32, coverage: &[u8], color: u32) {
-        let area = Rect::new(x, y, w, h).intersect(&self.clip);
-        for py in area.y..area.y + area.h {
-            let src_row = ((py - y) * w) as usize;
-            let dst_row = (py * self.w) as usize;
-            for px in area.x..area.x + area.w {
-                let a = coverage[src_row + (px - x) as usize] as u32;
-                self.blend_at(dst_row + px as usize, color, a);
-            }
-        }
-    }
-
-    /// Blend a translucent rectangle (selection rubber band, hover).
-    pub fn tint(&mut self, r: Rect, color: u32, a: u32) {
-        let r = r.intersect(&self.clip);
-        for py in r.y..r.y + r.h {
-            let row = (py * self.w) as usize;
-            for px in r.x..r.x + r.w {
-                self.blend_at(row + px as usize, color, a);
-            }
-        }
-    }
-
-    /// Blend one pixel (clipped here).
-    pub fn put(&mut self, x: i32, y: i32, color: u32, cov: f32) {
-        if !self.clip.contains(x, y) {
-            return;
-        }
-        let i = (y * self.w + x) as usize;
-        self.blend_at(i, color, (cov.clamp(0.0, 1.0) * 255.0) as u32);
-    }
-
-    /// A soft-edged line through `points`, `width` pixels wide.
-    pub fn stroke(&mut self, points: &[(f64, f64)], color: u32, width: f64) {
+    fn stroke(&mut self, points: &[(f64, f64)], color: u32, width: f64) {
         let r = (width / 2.0).max(0.5);
         let mut cover: std::collections::HashMap<(i32, i32), f32> = Default::default();
         let segs: Vec<((f64, f64), (f64, f64))> = if points.len() == 1 {
@@ -183,10 +95,7 @@ impl Canvas {
         }
     }
 
-    /// Pixels 0xAARRGGBB (`stride` per row) at (x, y), over a checkerboard
-    /// where they are transparent.
-    #[allow(clippy::too_many_arguments)]
-    pub fn picture(
+    fn picture(
         &mut self,
         x: i32,
         y: i32,
@@ -196,32 +105,35 @@ impl Canvas {
         stride: usize,
         checker: (u32, u32),
     ) {
-        let area = Rect::new(x, y, w, h).intersect(&self.clip);
+        let area = Rect::new(x, y, w, h).intersect(&self.clip());
+        if area.is_empty() {
+            return;
+        }
+        let t = self.tile;
+        let dst_px = self.px();
         for py in area.y..area.y + area.h {
             let src = (py - y) as usize * stride;
-            let dst = (py * self.w) as usize;
+            let dst = ((py - t.y) * t.w - t.x) as isize;
             for qx in area.x..area.x + area.w {
                 let s = px[src + (qx - x) as usize];
                 let a = s >> 24;
-                let i = dst + qx as usize;
+                let i = (dst + qx as isize) as usize;
                 if a == 255 {
-                    self.px[i] = s & 0xffffff;
+                    dst_px[i] = s & 0xffffff;
                 } else {
                     let ground = if ((qx >> 3) + (py >> 3)) & 1 == 0 {
                         checker.0
                     } else {
                         checker.1
                     };
-                    self.px[i] = ground;
-                    self.blend_at(i, s & 0xffffff, a);
+                    dst_px[i] = if a == 0 {
+                        ground
+                    } else {
+                        blend(ground, s & 0xffffff, a)
+                    };
                 }
             }
         }
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: u32 has no padding; the slice covers exactly the pixels.
-        unsafe { std::slice::from_raw_parts(self.px.as_ptr() as *const u8, self.px.len() * 4) }
     }
 }
 
@@ -233,19 +145,38 @@ mod tests {
     fn fill_is_clipped_to_the_canvas_and_the_clip_rect() {
         let mut c = Canvas::new(10, 10);
         c.fill(Rect::new(-5, -5, 8, 8), 0xffffff);
-        assert_eq!(c.px[0], 0xffffff);
-        assert_eq!(c.px[3], 0);
+        assert_eq!(c.get(0, 0), 0xffffff);
+        assert_eq!(c.get(3, 0), 0);
         c.set_clip(Rect::new(5, 5, 5, 5));
         c.fill(Rect::new(0, 0, 10, 10), 0x123456);
-        assert_eq!(c.px[4 * 10 + 4], 0);
-        assert_eq!(c.px[5 * 10 + 5], 0x123456);
+        assert_eq!(c.get(4, 4), 0);
+        assert_eq!(c.get(5, 5), 0x123456);
     }
 
     #[test]
     fn half_coverage_blends_halfway() {
         let mut c = Canvas::new(1, 1);
-        c.mask(0, 0, 1, 1, &[128], 0xffffff);
-        let v = c.px[0] & 0xff;
+        c.put(0, 0, 0xffffff, 0.5);
+        let v = c.get(0, 0) & 0xff;
         assert!((126..=130).contains(&v), "{v}");
+    }
+
+    #[test]
+    fn pictures_go_over_a_checkerboard_and_dashes_skip() {
+        let mut c = Canvas::new(20, 4);
+        c.picture(
+            0,
+            0,
+            2,
+            1,
+            &[0xff112233, 0x00000000],
+            2,
+            (0xaaaaaa, 0x555555),
+        );
+        assert_eq!(c.get(0, 0), 0x112233);
+        assert_eq!(c.get(1, 0), 0xaaaaaa);
+        c.dashed(Rect::new(0, 0, 20, 4), 0xffffff, 4);
+        assert_eq!(c.get(2, 0), 0xffffff);
+        assert_eq!(c.get(5, 0), 0);
     }
 }
