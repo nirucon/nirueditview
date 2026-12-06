@@ -5,9 +5,11 @@ use crate::files::{self, Sort};
 use crate::jobs::{Done, Job, Jobs};
 use crate::pdftools::{Find, TextSel};
 use crate::text::Text;
-use crate::x::{keys, X};
+use crate::x::{keys, Atoms, Win};
 use crate::{forms, pdf, pdfpages, pdftext, picture, theme};
 use image::RgbaImage;
+use nirukit::shell::Redraw;
+use nirukit::x::X;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -323,7 +325,9 @@ pub const INKS: [(u32, &str); 5] = [
 ];
 
 pub struct App {
-    pub x: X,
+    pub win: Win,
+    /// The atoms NIRUKIT does not know, once the window exists.
+    pub atoms: Option<Atoms>,
     pub cv: Canvas,
     pub ui: Text,
     pub sans: Text,
@@ -378,8 +382,7 @@ pub struct App {
 
 impl App {
     pub fn new(paths: Vec<PathBuf>) -> Result<Self, String> {
-        let x = X::open("NIRUEDITVIEW").map_err(|e| format!("no X display: {e}"))?;
-        let kit = nirukit::theme::load(x.root_theme().as_deref());
+        let kit = nirukit::theme::load(None);
         let pal = theme::from_kit(&kit.palette);
         let font_px = theme::configured_font_size(&nirukit::theme::config_home()).unwrap_or(13.0);
         let ui = Text::new(kit.font_path.as_deref())?;
@@ -388,7 +391,11 @@ impl App {
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
         let mut app = Self {
-            x,
+            win: Win {
+                title: "NIRUEDITVIEW".into(),
+                ..Win::default()
+            },
+            atoms: None,
             cv: Canvas::new(800, 600),
             ui,
             sans,
@@ -527,7 +534,7 @@ impl App {
                 preload: false,
             });
         }
-        self.x
+        self.win
             .set_title(&format!("{} · NIRUEDITVIEW", name_of(&path)));
         self.preload();
         self.dirty = true;
@@ -620,7 +627,7 @@ impl App {
     // ------------------------------------------------------------ geometry
 
     pub fn bar_h(&self) -> i32 {
-        if self.x.fullscreen || self.slides.is_some() {
+        if self.win.fullscreen || self.slides.is_some() {
             0
         } else {
             self.ui.size(self.font_px).height + 10
@@ -640,7 +647,7 @@ impl App {
                 let (iw, ih) = (d.image.width() as f64, d.image.height() as f64);
                 if self.fit {
                     self.zoom = (v.w as f64 / iw).min(v.h as f64 / ih).min(1.0);
-                    if self.slides.is_some() || self.x.fullscreen {
+                    if self.slides.is_some() || self.win.fullscreen {
                         self.zoom = (v.w as f64 / iw).min(v.h as f64 / ih);
                     }
                 }
@@ -988,7 +995,7 @@ impl App {
         self.last_click = Some((now, x, y));
         if double {
             self.last_click = None;
-            self.x.toggle_fullscreen();
+            self.win.toggle_fullscreen();
             return;
         }
         if matches!(self.doc, Doc::Pic(_)) && self.tool == Tool::None {
@@ -1233,7 +1240,7 @@ impl App {
             self.list = files::list(dir, self.sort);
         }
         self.index = self.list.iter().position(|p| *p == to).unwrap_or(0);
-        self.x
+        self.win
             .set_title(&format!("{} · NIRUEDITVIEW", name_of(&to)));
         self.thumbs.remove(&to);
     }
@@ -1283,7 +1290,7 @@ impl App {
         if let Doc::Pic(d) = &self.doc {
             self.clip_text.clear();
             self.clip_png = picture::png_bytes(d.shown());
-            self.x.own_clipboard();
+            self.win.claim_clipboard = true;
             self.flash("The picture is on the clipboard", false);
         }
     }
@@ -1460,8 +1467,8 @@ impl App {
 
     pub fn toggle_slides(&mut self) {
         if let Some(s) = self.slides.take() {
-            if self.x.fullscreen && !s.was_fullscreen {
-                self.x.toggle_fullscreen();
+            if self.win.fullscreen && !s.was_fullscreen {
+                self.win.toggle_fullscreen();
             }
             self.fit = true;
             self.refit();
@@ -1472,9 +1479,9 @@ impl App {
             self.flash("No pictures here for a slideshow", false);
             return;
         }
-        let was = self.x.fullscreen;
+        let was = self.win.fullscreen;
         if !was {
-            self.x.toggle_fullscreen();
+            self.win.toggle_fullscreen();
         }
         self.gallery = false;
         self.slides = Some(Slides {
@@ -1512,68 +1519,38 @@ impl App {
 
     // ------------------------------------------------------------ loop
 
-    pub fn run(&mut self) {
-        let (xfd, wfd) = (self.x.fd(), self.jobs.wake_fd);
-        while !self.quit {
-            while let Some(ev) = self.x.poll() {
-                self.event(ev);
-                if self.quit {
-                    return;
-                }
-            }
-            while let Ok(done) = self.jobs.rx.try_recv() {
-                self.job_done(done);
-            }
-            self.tick();
-            if self.dirty {
-                self.draw();
-                self.x.present(&self.cv);
-                self.dirty = false;
-            }
-            self.x.flush();
-            let mut fds = [
-                libc::pollfd {
-                    fd: xfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: wfd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let timeout = self.timeout();
-            unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
-            if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                return;
-            }
-            if fds[1].revents & libc::POLLIN != 0 {
-                self.jobs.drain_wake();
-            }
-        }
-    }
-
-    fn timeout(&self) -> i32 {
-        let now = Instant::now();
-        let mut t = Duration::from_secs(60);
+    /// When the next timer is due: a GIF frame, the next slide, a message
+    /// to take down. None while there is nothing to wait for: no wake-up.
+    fn due(&self) -> Option<Instant> {
+        let mut t: Option<Instant> = None;
+        let mut at = |n: Instant| t = Some(t.map_or(n, |t| t.min(n)));
         if let Doc::Pic(d) = &self.doc {
             if let Some(n) = d.next_frame {
-                t = t.min(n.saturating_duration_since(now));
+                at(n);
             }
         }
         if let Some(s) = &self.slides {
             if !s.paused {
-                t = t.min(s.next.saturating_duration_since(now));
+                at(s.next);
             }
         }
-        if let Some((_, at, _)) = &self.message {
-            t = t.min((*at + Duration::from_secs(4)).saturating_duration_since(now));
+        if let Some((_, shown, _)) = &self.message {
+            at(*shown + Duration::from_secs(4) + Duration::from_millis(1));
         }
-        t.as_millis().min(60_000) as i32 + 1
+        t
     }
 
-    fn tick(&mut self) {
+    fn redraw(&self) -> Redraw {
+        if self.dirty {
+            Redraw::Full
+        } else {
+            Redraw::None
+        }
+    }
+
+    /// Timers, and the PDF pages on screen asked for: after every event,
+    /// finished job and timer.
+    fn advance(&mut self) {
         let now = Instant::now();
         if let Doc::Pic(d) = &mut self.doc {
             if !d.frames.is_empty() && d.next_frame.is_none() && self.tool == Tool::None {
@@ -1640,20 +1617,24 @@ impl App {
 
     // ------------------------------------------------------------ events
 
-    fn event(&mut self, ev: Event) {
+    /// The X events NIRUKIT's shell leaves to the app: keys with their raw
+    /// state, the mouse, closing, drops and pastes of a picture.
+    fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
+        let a = self.atoms.as_ref()?;
         match ev {
-            Event::Expose(e) if e.count == 0 => self.dirty = true,
-            Event::ConfigureNotify(e) if e.window == self.x.win => {
-                if e.width as i32 != self.cv.tile.w || e.height as i32 != self.cv.tile.h {
-                    self.cv = Canvas::new(e.width as i32, e.height as i32);
-                    self.scaled = None;
-                    self.refit();
-                    self.dirty = true;
+            Event::ClientMessage(e) => {
+                let d = e.data.as_data32();
+                if e.type_ == x.atoms.wm_protocols && d[0] == x.atoms.wm_delete {
+                    self.want_quit();
+                } else if e.type_ == a.xdnd_position {
+                    crate::x::send_client(x, d[0], a.xdnd_status, [x.win, 1, 0, 0, a.xdnd_copy]);
+                } else if e.type_ == a.xdnd_drop {
+                    crate::x::request_drop(x, a, d[2]);
+                    crate::x::send_client(x, d[0], a.xdnd_finished, [x.win, 1, a.xdnd_copy, 0, 0]);
                 }
             }
-            Event::ClientMessage(e) => self.client_message(e),
-            Event::SelectionNotify(e) if e.property == self.x.atoms.dnd_prop => {
-                let data = self.x.take_drop();
+            Event::SelectionNotify(e) if e.property == a.dnd_prop => {
+                let data = crate::x::take_drop(x, a);
                 let paths = crate::x::parse_uris(&data);
                 if let Some(p) = paths.first() {
                     if self.pad.is_some() && picture::is_picture(p) {
@@ -1673,50 +1654,26 @@ impl App {
                 self.dirty = true;
             }
             Event::SelectionRequest(e) => {
-                self.x.answer(&e, &self.clip_png, &self.clip_text);
-            }
-            Event::PropertyNotify(e) if e.atom == self.x.atoms.niruwm_theme => {
-                if let Some(name) = self.x.root_theme() {
-                    self.pal = theme::from_kit(&nirukit::theme::load(Some(&name)).palette);
-                    self.dirty = true;
-                }
+                crate::x::answer(x, a, e, &self.clip_png, &self.clip_text);
             }
             Event::KeyPress(e) => {
-                let sym = self.x.keysym(e.detail, e.state);
+                let sym = crate::x::keysym(x, e.detail, e.state);
                 self.key(sym, e.state);
             }
-            Event::ButtonPress(e) => self.press(e),
+            Event::ButtonPress(e) => self.press(*e),
             Event::ButtonRelease(e) => {
                 if e.detail == 1 {
                     self.release(e.event_x as i32, e.event_y as i32);
                 }
             }
             Event::MotionNotify(e) => self.motion(e.event_x as i32, e.event_y as i32),
-            _ => {}
+            _ => return None,
         }
-    }
-
-    fn client_message(&mut self, e: x11rb::protocol::xproto::ClientMessageEvent) {
-        let a = &self.x.atoms;
-        let d = e.data.as_data32();
-        if e.type_ == a.wm_protocols && d[0] == a.wm_delete {
-            self.want_quit();
-        } else if e.type_ == a.xdnd_position {
-            let source = d[0];
-            self.x.send_client(
-                source,
-                self.x.atoms.xdnd_status,
-                [self.x.win, 1, 0, 0, self.x.atoms.xdnd_copy],
-            );
-        } else if e.type_ == a.xdnd_drop {
-            let source = d[0];
-            self.x.request_drop(d[2]);
-            self.x.send_client(
-                source,
-                self.x.atoms.xdnd_finished,
-                [self.x.win, 1, self.x.atoms.xdnd_copy, 0, 0],
-            );
+        if let Some(a) = &self.atoms {
+            self.win.apply(x, a);
         }
+        self.advance();
+        Some(self.redraw())
     }
 
     pub fn want_quit(&mut self) {
@@ -1899,7 +1856,7 @@ impl App {
                 }
             }
             (0x66, false) | (keys::F11, _) => {
-                self.x.toggle_fullscreen();
+                self.win.toggle_fullscreen();
             }
             (0x67, false) => self.toggle_gallery(),
             (0xffc2, _) => self.toggle_slides(),
@@ -1977,8 +1934,8 @@ impl App {
     fn leave_or_quit(&mut self) {
         if self.gallery {
             self.gallery = false;
-        } else if self.x.fullscreen {
-            self.x.toggle_fullscreen();
+        } else if self.win.fullscreen {
+            self.win.toggle_fullscreen();
         } else {
             self.want_quit();
         }
@@ -2570,4 +2527,111 @@ pub fn keysym_char(sym: u32) -> Option<char> {
         0x0100_0000..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
         _ => None,
     }
+}
+
+/// NIRUKIT's shell runs the window. NIRUEDITVIEW draws a whole frame into
+/// its own canvas when something changed (`prepare`), and each tile the
+/// shell sends is copied from it (`paint`), so the look is the same as
+/// when it sent the frame itself.
+impl nirukit::shell::App for App {
+    fn paint(&mut self, f: &mut nirukit::shell::Frame) {
+        let t = self.cv.tile;
+        f.cv.blit(Rect::new(0, 0, t.w, t.h), self.cv.pixels());
+    }
+
+    fn dirty(&mut self, out: &mut Vec<Rect>) {
+        out.push(Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h));
+    }
+
+    fn resize(&mut self, w: i32, h: i32) {
+        if w != self.cv.tile.w || h != self.cv.tile.h {
+            self.cv = Canvas::new(w, h);
+            self.scaled = None;
+            self.refit();
+            self.dirty = true;
+        }
+    }
+
+    fn prepare(&mut self, _text: &mut Text, th: &nirukit::theme::Theme) {
+        let pal = theme::from_kit(&th.palette);
+        if pal != self.pal {
+            self.pal = pal;
+            self.dirty = true;
+        }
+        if self.dirty {
+            // The pages on screen at this size and zoom are asked for
+            // before the frame, as the old loop did on every turn.
+            self.advance();
+            self.draw();
+            self.dirty = false;
+        }
+    }
+
+    fn key(&mut self, _k: &nirukit::shell::KeyEv) -> Redraw {
+        Redraw::None
+    }
+
+    fn mouse(&mut self, _m: nirukit::shell::Mouse) -> Redraw {
+        Redraw::None
+    }
+
+    fn poll(&mut self) -> Redraw {
+        while let Ok(done) = self.jobs.rx.try_recv() {
+            self.job_done(done);
+        }
+        self.advance();
+        self.redraw()
+    }
+
+    fn next_tick(&self) -> Option<Instant> {
+        self.due()
+    }
+
+    fn tick(&mut self) -> Redraw {
+        self.advance();
+        self.redraw()
+    }
+
+    fn visible(&mut self, _v: bool) {}
+
+    fn title(&self) -> &str {
+        &self.win.title
+    }
+
+    fn wants_quit(&self) -> bool {
+        self.quit
+    }
+
+    fn opened(&mut self, x: &mut X) {
+        if let Ok(a) = Atoms::intern(x) {
+            let _ = a.setup(x);
+            self.atoms = Some(a);
+        }
+    }
+
+    fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
+        App::event(self, x, ev)
+    }
+}
+
+/// Open the window (two thirds of the screen wide, three quarters high)
+/// and run until the app quits.
+pub fn run(paths: Vec<PathBuf>, started: Instant) -> Result<(), String> {
+    let (c, screen) = x11rb::connect(None).map_err(|e| format!("no X display: {e}"))?;
+    let (sw, sh) = nirukit::x::screen_of(&c, screen);
+    let (w, h) = ((sw * 2 / 3).max(640).min(sw), (sh * 3 / 4).max(480).min(sh));
+    let mut app = App::new(paths)?;
+    let opts = nirukit::shell::Opts {
+        title: "NIRUEDITVIEW",
+        class: "nirueditview",
+        size: (w as u16, h as u16),
+        pos: (0, 0),
+        min: (1, 1),
+        kind: nirukit::x::Kind::Normal,
+        icon: |_| Vec::new(),
+        watch: Vec::new(),
+        claim: None,
+        conn: Some((c, screen)),
+    };
+    nirukit::shell::run(&mut app, opts, started).map_err(|e| e.to_string())
 }

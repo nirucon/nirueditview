@@ -30,6 +30,7 @@ form, P pages, Ctrl+S saves a copy. The original is kept unless you choose
 Ctrl+Shift+S (pictures).";
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     nirukit::app::init("nirueditview");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -58,12 +59,8 @@ fn main() -> ExitCode {
             }
         })
         .collect();
-    match app::App::new(paths) {
-        Ok(mut a) => {
-            a.refit();
-            a.run();
-            ExitCode::SUCCESS
-        }
+    match app::run(paths, started) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nirueditview: {e}");
             ExitCode::FAILURE

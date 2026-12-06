@@ -53,7 +53,7 @@ impl App {
     pub fn draw(&mut self) {
         let p = self.pal;
         let (w, h) = (self.cv.tile.w, self.cv.tile.h);
-        let ground = if self.x.fullscreen || self.slides.is_some() {
+        let ground = if self.win.fullscreen || self.slides.is_some() {
             0x000000
         } else {
             theme::blend(p.background, 0x000000, 0.25)

@@ -275,7 +275,7 @@ impl App {
         };
         self.clip_text = pdftext::text_of(ws, a, b);
         self.clip_png.clear();
-        self.x.own_clipboard();
+        self.win.claim_clipboard = true;
         let n = self.clip_text.split_whitespace().count();
         self.flash(
             &format!("{n} word{} on the clipboard", if n == 1 { "" } else { "s" }),

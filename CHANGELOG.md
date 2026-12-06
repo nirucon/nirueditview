@@ -1,3 +1,22 @@
+# NIRUEDITVIEW 0.3.0
+
+- Built on NIRUKIT (the toolkit shared by the NIRUX GUI apps): its canvas,
+  text, theme, window and event loop replace NIRUEDITVIEW's own copies.
+  Same look (the golden images of 14 views in three themes match the
+  0.2.0 ones pixel for pixel), same keys, same features.
+- Faster first frame (median of 25 starts, interleaved with 0.2.0 on a
+  busy build host): a picture 19.8 ms to 8.2 ms, a PDF 28.0 ms to 19.9 ms.
+- Frames go to the X server through shared memory (MIT-SHM); the window
+  does no work while it is hidden, and no longer wakes up once a minute
+  while idle.
+- The theme also follows changes of the NIRUWM configuration files, not
+  only the theme NIRUWM publishes; user theme files are read the way
+  NIRUWM and the other NIRUX apps read them.
+- Memory: about 2 MB more after the start (a picture 19.0 MB to 20.9 MB,
+  a PDF 22.7 MB to 24.3 MB), mostly the 1 MiB shared-memory tile the frames
+  go through. The binary grows by under 2 %.
+- `tests/xvfb.sh`: `XVFB_DISPLAY` picks the display number.
+
 # NIRUEDITVIEW 0.2.0
 
 - PDF text: `Ctrl+F` finds text (every place lit up, `Enter` and

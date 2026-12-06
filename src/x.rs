@@ -1,25 +1,13 @@
-//! X11: the window, keys, full screen, files dropped on the window (XDND)
-//! and a picture (image/png) or text from a PDF on the clipboard.
-use crate::canvas::Canvas;
+//! What NIRUKIT's window does not do for NIRUEDITVIEW: full screen, files
+//! dropped on the window (XDND), and a picture (image/png) or text from a
+//! PDF on the clipboard. The window, keys and drawing are NIRUKIT's.
+use nirukit::x::{Res, X};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::*;
-use x11rb::protocol::Event;
-use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-
 pub struct Atoms {
-    pub wm_protocols: Atom,
-    pub wm_delete: Atom,
-    pub net_wm_name: Atom,
-    pub net_wm_pid: Atom,
-    pub net_wm_state: Atom,
     pub net_wm_state_fullscreen: Atom,
-    pub utf8: Atom,
-    pub niruwm_theme: Atom,
-    pub clipboard: Atom,
-    pub targets: Atom,
     pub png: Atom,
     pub uri_list: Atom,
     pub xdnd_aware: Atom,
@@ -32,342 +20,198 @@ pub struct Atoms {
     pub dnd_prop: Atom,
 }
 
-pub struct X {
-    pub c: RustConnection,
-    pub root: Window,
-    pub depth: u8,
-    gc: Gcontext,
-    pub atoms: Atoms,
-    pub win: Window,
-    pub fullscreen: bool,
-    min_keycode: u8,
-    per: u8,
-    keysyms: Vec<u32>,
-}
+impl Atoms {
+    /// Ask for every atom first and wait once: one round trip.
+    pub fn intern(x: &X) -> Res<Self> {
+        let names = [
+            "_NET_WM_STATE_FULLSCREEN",
+            "image/png",
+            "text/uri-list",
+            "XdndAware",
+            "XdndPosition",
+            "XdndStatus",
+            "XdndDrop",
+            "XdndFinished",
+            "XdndSelection",
+            "XdndActionCopy",
+            "_NIRUEDITVIEW_DND",
+        ];
+        let cookies: Vec<_> = names
+            .iter()
+            .map(|n| x.c.intern_atom(false, n.as_bytes()))
+            .collect::<Result<_, _>>()?;
+        let mut g = Vec::with_capacity(names.len());
+        for ck in cookies {
+            g.push(ck.reply()?.atom);
+        }
+        Ok(Atoms {
+            net_wm_state_fullscreen: g[0],
+            png: g[1],
+            uri_list: g[2],
+            xdnd_aware: g[3],
+            xdnd_position: g[4],
+            xdnd_status: g[5],
+            xdnd_drop: g[6],
+            xdnd_finished: g[7],
+            xdnd_selection: g[8],
+            xdnd_copy: g[9],
+            dnd_prop: g[10],
+        })
+    }
 
-fn atom(c: &RustConnection, name: &str) -> Res<Atom> {
-    Ok(c.intern_atom(false, name.as_bytes())?.reply()?.atom)
-}
-
-impl X {
-    pub fn open(title: &str) -> Res<Self> {
-        let (c, screen) = x11rb::connect(None)?;
-        let s = &c.setup().roots[screen];
-        let (root, depth, visual) = (s.root, s.root_depth, s.root_visual);
-        let (sw, sh) = (s.width_in_pixels, s.height_in_pixels);
-        let atoms = Atoms {
-            wm_protocols: atom(&c, "WM_PROTOCOLS")?,
-            wm_delete: atom(&c, "WM_DELETE_WINDOW")?,
-            net_wm_name: atom(&c, "_NET_WM_NAME")?,
-            net_wm_pid: atom(&c, "_NET_WM_PID")?,
-            net_wm_state: atom(&c, "_NET_WM_STATE")?,
-            net_wm_state_fullscreen: atom(&c, "_NET_WM_STATE_FULLSCREEN")?,
-            utf8: atom(&c, "UTF8_STRING")?,
-            niruwm_theme: atom(&c, "_NIRUWM_THEME")?,
-            clipboard: atom(&c, "CLIPBOARD")?,
-            targets: atom(&c, "TARGETS")?,
-            png: atom(&c, "image/png")?,
-            uri_list: atom(&c, "text/uri-list")?,
-            xdnd_aware: atom(&c, "XdndAware")?,
-            xdnd_position: atom(&c, "XdndPosition")?,
-            xdnd_status: atom(&c, "XdndStatus")?,
-            xdnd_drop: atom(&c, "XdndDrop")?,
-            xdnd_finished: atom(&c, "XdndFinished")?,
-            xdnd_selection: atom(&c, "XdndSelection")?,
-            xdnd_copy: atom(&c, "XdndActionCopy")?,
-            dnd_prop: atom(&c, "_NIRUEDITVIEW_DND")?,
-        };
-        let events = EventMask::EXPOSURE
-            | EventMask::KEY_PRESS
-            | EventMask::BUTTON_PRESS
-            | EventMask::BUTTON_RELEASE
-            | EventMask::POINTER_MOTION
-            | EventMask::STRUCTURE_NOTIFY;
-        let win = c.generate_id()?;
-        let (w, h) = ((sw as u32 * 2 / 3).max(640), (sh as u32 * 3 / 4).max(480));
-        c.create_window(
-            depth,
-            win,
-            root,
-            0,
-            0,
-            w.min(sw as u32) as u16,
-            h.min(sh as u32) as u16,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            visual,
-            &CreateWindowAux::new()
-                .background_pixel(s.black_pixel)
-                .bit_gravity(Gravity::NORTH_WEST)
-                .event_mask(events),
-        )?;
-        c.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )?;
-        c.change_property8(
+    /// Before the window is mapped: its class as before NIRUKIT (instance
+    /// and class differ), XDND version 5, and no window icon (NIRUEDITVIEW
+    /// has none of its own).
+    pub fn setup(&self, x: &X) -> Res<()> {
+        x.c.delete_property(x.win, x.atoms.net_wm_icon)?;
+        x.c.change_property8(
             PropMode::REPLACE,
-            win,
+            x.win,
             AtomEnum::WM_CLASS,
             AtomEnum::STRING,
             b"nirueditview\0NIRUEDITVIEW\0",
         )?;
-        c.change_property32(
+        x.c.change_property32(
             PropMode::REPLACE,
-            win,
-            atoms.net_wm_pid,
-            AtomEnum::CARDINAL,
-            &[std::process::id()],
-        )?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atoms.wm_protocols,
-            AtomEnum::ATOM,
-            &[atoms.wm_delete],
-        )?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atoms.xdnd_aware,
+            x.win,
+            self.xdnd_aware,
             AtomEnum::ATOM,
             &[5],
         )?;
-        let gc = c.generate_id()?;
-        c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))?;
-        let setup = c.setup();
-        let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
-        let map = c
-            .get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)?
-            .reply()?;
-        let x = X {
-            c,
-            root,
-            depth,
-            gc,
-            atoms,
-            win,
-            fullscreen: false,
-            min_keycode,
-            per: map.keysyms_per_keycode,
-            keysyms: map.keysyms,
-        };
-        x.set_title(title);
-        x.c.map_window(win)?;
-        x.c.flush()?;
-        Ok(x)
+        Ok(())
     }
+}
 
-    pub fn set_title(&self, t: &str) {
-        for (prop, kind) in [
-            (self.atoms.net_wm_name, self.atoms.utf8),
-            (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()),
-        ] {
-            let _ = self
-                .c
-                .change_property8(PropMode::REPLACE, self.win, prop, kind, t.as_bytes());
-        }
-        self.flush();
-    }
+/// What the app wants from the window; sent with [`Win::apply`] while the
+/// app handles an X event.
+#[derive(Default)]
+pub struct Win {
+    pub fullscreen: bool,
+    pub sent_fullscreen: bool,
+    pub title: String,
+    pub claim_clipboard: bool,
+}
 
-    pub fn fd(&self) -> i32 {
-        use std::os::fd::AsRawFd;
-        self.c.stream().as_raw_fd()
-    }
-
-    pub fn poll(&self) -> Option<Event> {
-        self.c.poll_for_event().ok().flatten()
-    }
-
-    pub fn flush(&self) {
-        let _ = self.c.flush();
-    }
-
-    /// Ask the window manager for full screen (or back), EWMH style.
+impl Win {
     pub fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
-        let ev = ClientMessageEvent::new(
-            32,
-            self.win,
-            self.atoms.net_wm_state,
-            [
-                u32::from(self.fullscreen),
-                self.atoms.net_wm_state_fullscreen,
-                0,
-                1,
-                0,
-            ],
-        );
-        let _ = self.c.send_event(
-            false,
-            self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            ev,
-        );
-        self.flush();
     }
 
-    /// Copy a canvas to the window, in slices that fit the request size.
-    pub fn present(&self, cv: &Canvas) {
-        let bytes = cv.as_bytes();
-        let max = self.c.maximum_request_bytes().saturating_sub(64).max(4096);
-        let row_bytes = cv.tile.w as usize * 4;
-        let rows = (max / row_bytes.max(1)).max(1);
-        let mut y = 0usize;
-        while y < cv.tile.h as usize {
-            let n = rows.min(cv.tile.h as usize - y);
-            let _ = self.c.put_image(
-                ImageFormat::Z_PIXMAP,
-                self.win,
-                self.gc,
-                cv.tile.w as u16,
-                n as u16,
-                0,
-                y as i16,
-                0,
-                self.depth,
-                &bytes[y * row_bytes..(y + n) * row_bytes],
+    pub fn set_title(&mut self, t: &str) {
+        self.title.clear();
+        self.title.push_str(t);
+    }
+
+    pub fn apply(&mut self, x: &X, a: &Atoms) {
+        if self.fullscreen != self.sent_fullscreen {
+            self.sent_fullscreen = self.fullscreen;
+            // Ask the window manager for full screen (or back), EWMH style.
+            let ev = ClientMessageEvent::new(
+                32,
+                x.win,
+                x.atoms.net_wm_state,
+                [
+                    u32::from(self.fullscreen),
+                    a.net_wm_state_fullscreen,
+                    0,
+                    1,
+                    0,
+                ],
             );
-            y += n;
-        }
-        self.flush();
-    }
-
-    pub fn root_theme(&self) -> Option<String> {
-        let r = self
-            .c
-            .get_property(
+            let _ = x.c.send_event(
                 false,
-                self.root,
-                self.atoms.niruwm_theme,
-                AtomEnum::ANY,
-                0,
-                64,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-        let s = String::from_utf8(r.value).ok()?;
-        let s = s.trim_end_matches('\0').trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-
-    pub fn keysym(&self, keycode: u8, state: KeyButMask) -> u32 {
-        let i = (keycode.saturating_sub(self.min_keycode)) as usize * self.per as usize;
-        let shift = state.contains(KeyButMask::SHIFT);
-        let get = |k: usize| self.keysyms.get(i + k).copied().unwrap_or(0);
-        let low = get(0);
-        let high = get(1);
-        if shift && high != 0 {
-            high
-        } else if shift && (0x61..=0x7a).contains(&low) {
-            low - 0x20
-        } else {
-            low
+                x.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
         }
+        if std::mem::take(&mut self.claim_clipboard) {
+            let _ = x.own_clipboard();
+        }
+        let _ = x.c.flush();
     }
+}
 
-    // ------------------------------------------------------------ clipboard
-
-    pub fn own_clipboard(&self) {
-        let _ = self
-            .c
-            .set_selection_owner(self.win, self.atoms.clipboard, x11rb::CURRENT_TIME);
-        self.flush();
-    }
-
-    /// Answer a paste: with the PNG bytes of a picture, or with text (from
-    /// a PDF) when there is text. Large pictures go in one property when the
-    /// server takes it (most do up to many megabytes).
-    pub fn answer(&self, e: &SelectionRequestEvent, png: &[u8], text: &str) {
-        let a = &self.atoms;
-        let prop = if e.property == x11rb::NONE {
-            e.target
+/// Answer a paste: with the PNG bytes of a picture, or with text (from a
+/// PDF) when there is text. Large pictures go in one property when the
+/// server takes it (most do up to many megabytes).
+pub fn answer(x: &X, a: &Atoms, e: &SelectionRequestEvent, png: &[u8], text: &str) {
+    let k = &x.atoms;
+    let prop = if e.property == x11rb::NONE {
+        e.target
+    } else {
+        e.property
+    };
+    let string: Atom = AtomEnum::STRING.into();
+    let ok = if e.target == k.targets {
+        let offer = if text.is_empty() {
+            vec![k.targets, a.png]
         } else {
-            e.property
+            vec![k.targets, k.utf8, string]
         };
-        let string: Atom = AtomEnum::STRING.into();
-        let ok = if e.target == a.targets {
-            let offer = if text.is_empty() {
-                vec![a.targets, a.png]
-            } else {
-                vec![a.targets, a.utf8, string]
-            };
-            self.c
-                .change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &offer)
+        x.c.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &offer)
+            .is_ok()
+    } else if (e.target == k.utf8 || e.target == string) && !text.is_empty() {
+        let max = x.c.maximum_request_bytes().saturating_sub(64);
+        text.len() <= max
+            && x.c
+                .change_property8(
+                    PropMode::REPLACE,
+                    e.requestor,
+                    prop,
+                    e.target,
+                    text.as_bytes(),
+                )
                 .is_ok()
-        } else if (e.target == a.utf8 || e.target == string) && !text.is_empty() {
-            let max = self.c.maximum_request_bytes().saturating_sub(64);
-            text.len() <= max
-                && self
-                    .c
-                    .change_property8(
-                        PropMode::REPLACE,
-                        e.requestor,
-                        prop,
-                        e.target,
-                        text.as_bytes(),
-                    )
-                    .is_ok()
-        } else if e.target == a.png && !png.is_empty() && text.is_empty() {
-            let max = self.c.maximum_request_bytes().saturating_sub(64);
-            png.len() <= max
-                && self
-                    .c
-                    .change_property8(PropMode::REPLACE, e.requestor, prop, a.png, png)
-                    .is_ok()
-        } else {
-            false
-        };
-        let ev = SelectionNotifyEvent {
-            response_type: SELECTION_NOTIFY_EVENT,
-            sequence: 0,
-            time: e.time,
-            requestor: e.requestor,
-            selection: e.selection,
-            target: e.target,
-            property: if ok { prop } else { x11rb::NONE },
-        };
-        let _ = self
-            .c
-            .send_event(false, e.requestor, EventMask::NO_EVENT, ev);
-        self.flush();
-    }
+    } else if e.target == a.png && !png.is_empty() && text.is_empty() {
+        let max = x.c.maximum_request_bytes().saturating_sub(64);
+        png.len() <= max
+            && x.c
+                .change_property8(PropMode::REPLACE, e.requestor, prop, a.png, png)
+                .is_ok()
+    } else {
+        false
+    };
+    let ev = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: e.time,
+        requestor: e.requestor,
+        selection: e.selection,
+        target: e.target,
+        property: if ok { prop } else { x11rb::NONE },
+    };
+    let _ = x.c.send_event(false, e.requestor, EventMask::NO_EVENT, ev);
+    let _ = x.c.flush();
+}
 
-    // ------------------------------------------------------------ dropping
+// ---------------------------------------------------------------- dropping
 
-    pub fn send_client(&self, to: Window, kind: Atom, data: [u32; 5]) {
-        let ev = ClientMessageEvent::new(32, to, kind, data);
-        let _ = self.c.send_event(false, to, EventMask::NO_EVENT, ev);
-        self.flush();
-    }
+pub fn send_client(x: &X, to: Window, kind: Atom, data: [u32; 5]) {
+    let ev = ClientMessageEvent::new(32, to, kind, data);
+    let _ = x.c.send_event(false, to, EventMask::NO_EVENT, ev);
+    let _ = x.c.flush();
+}
 
-    pub fn request_drop(&self, time: u32) {
-        let _ = self.c.convert_selection(
-            self.win,
-            self.atoms.xdnd_selection,
-            self.atoms.uri_list,
-            self.atoms.dnd_prop,
-            time,
-        );
-        self.flush();
-    }
+pub fn request_drop(x: &X, a: &Atoms, time: u32) {
+    let _ =
+        x.c.convert_selection(x.win, a.xdnd_selection, a.uri_list, a.dnd_prop, time);
+    let _ = x.c.flush();
+}
 
-    pub fn take_drop(&self) -> Vec<u8> {
-        self.c
-            .get_property(
-                true,
-                self.win,
-                self.atoms.dnd_prop,
-                AtomEnum::ANY,
-                0,
-                1 << 24,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.value)
-            .unwrap_or_default()
-    }
+pub fn take_drop(x: &X, a: &Atoms) -> Vec<u8> {
+    x.c.get_property(true, x.win, a.dnd_prop, AtomEnum::ANY, 0, 1 << 24)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.value)
+        .unwrap_or_default()
+}
+
+/// The keysym of a key as NIRUEDITVIEW has always read it: Shift picks the
+/// second column; Caps Lock and AltGr do not change the bindings.
+pub fn keysym(x: &X, keycode: u8, state: KeyButMask) -> u32 {
+    let plain = u16::from(state) & !u16::from(KeyButMask::LOCK | KeyButMask::MOD5);
+    x.keysym(keycode, KeyButMask::from(plain))
 }
 
 /// Local paths from a text/uri-list.

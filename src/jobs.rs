@@ -1,7 +1,8 @@
 //! Work off the window's thread: pictures decoded (the one asked for first,
 //! then its neighbours, so turning a page is instant), PDF pages drawn,
 //! thumbnails made, the words of a PDF read and the wallpaper set.
-//! Results come back on a channel, and a pipe wakes the window's poll.
+//! Results come back on a channel, and NIRUKIT's waker wakes the window's
+//! event loop.
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -94,19 +95,11 @@ struct Queue {
 pub struct Jobs {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     pub rx: Receiver<Done>,
-    pub wake_fd: i32,
-    wake_w: i32,
-}
-
-fn poke(fd: i32) {
-    let b = [1u8];
-    unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, 1) };
 }
 
 impl Jobs {
     pub fn start(threads: usize) -> Self {
-        let mut fds = [0i32; 2];
-        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        let waker = nirukit::shell::waker();
         let queue = Arc::new((
             Mutex::new(Queue {
                 jobs: Vec::new(),
@@ -116,7 +109,7 @@ impl Jobs {
         ));
         let (tx, rx): (Sender<Done>, Receiver<Done>) = std::sync::mpsc::channel();
         for i in 0..threads.max(1) {
-            let (q, tx, w) = (queue.clone(), tx.clone(), fds[1]);
+            let (q, tx) = (queue.clone(), tx.clone());
             let _ = std::thread::Builder::new()
                 .name(format!("nirueditview-{i}"))
                 .spawn(move || loop {
@@ -168,15 +161,10 @@ impl Jobs {
                     if tx.send(done).is_err() {
                         return;
                     }
-                    poke(w);
+                    waker.wake();
                 });
         }
-        Self {
-            queue,
-            rx,
-            wake_fd: fds[0],
-            wake_w: fds[1],
-        }
+        Self { queue, rx }
     }
 
     /// Queue a job unless the same one is queued or running.
@@ -197,23 +185,5 @@ impl Jobs {
         if let Ok(mut g) = self.queue.0.lock() {
             g.jobs.retain(|j| !f(j));
         }
-    }
-
-    pub fn drain_wake(&self) {
-        let mut buf = [0u8; 64];
-        while unsafe {
-            libc::read(
-                self.wake_fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        } > 0
-        {}
-    }
-
-    /// A wake-up from the window's own thread (a timer elsewhere).
-    #[allow(dead_code)]
-    pub fn wake(&self) {
-        poke(self.wake_w);
     }
 }
