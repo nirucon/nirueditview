@@ -16,7 +16,7 @@ lopdf = { version = "0.47", default-features = false }
 flate2 = "1"
 kamadak-exif = "0.6"
 md5 = "0.8"
-nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.4.0" }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.5.0" }
 
 [profile.release]
 lto = true
