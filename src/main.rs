@@ -6,6 +6,7 @@ mod canvas;
 mod files;
 mod forms;
 mod jobs;
+mod keymap;
 mod pdf;
 mod pdfpages;
 mod pdftext;

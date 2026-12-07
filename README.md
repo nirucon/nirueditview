@@ -104,7 +104,7 @@ a picture or a PDF is as quick as before.
 | PDF `T`, `D`, `X` | text, today's date, a cross |
 | PDF drag, corner, arrows | move, resize, nudge; `Delete` removes |
 | PDF `Ctrl+S` | save a signed (or filled) copy |
-| PDF `Ctrl+F` | find: `Enter` next, `Shift+Enter` previous, `Esc` closes |
+| PDF `/`, `Ctrl+F` | find: `Enter` next, `Shift+Enter` previous, `Esc` closes |
 | PDF `Shift` and drag, `Ctrl+C` | choose text, copy it |
 | PDF `E` | fill in the form: click or `Tab`, then `Enter` or `Space` |
 | PDF `P` | pages view |
@@ -112,8 +112,13 @@ a picture or a PDF is as quick as before.
 | Pages: `Delete`, `Shift` and arrows | remove, move earlier or later |
 | Pages: `M`, `E` | add a PDF at the end, save pages as a new file |
 | Pages: `Ctrl+Z`, `Ctrl+S`, `Esc` | undo, save the new order, back |
-| `?`, `F1` | all keys |
-| `Q`, `Esc` | quit |
+| `?`, `F1` | all keys (the help is drawn from the same table the keys are read with) |
+| `Esc` | close the top layer (a tool, the find bar, details, the gallery, full screen), then quit |
+| `Ctrl+Q`, `Ctrl+W`, `Q` | quit (asks first with unsaved changes) |
+
+The keys follow the NIRUX key standard (`?`/`F1` help, `Esc` closes the
+top layer, `Ctrl+Q`/`Ctrl+W` quit, `/`/`Ctrl+F` find), from NIRUKIT's
+`keys`.
 
 ## Install
 

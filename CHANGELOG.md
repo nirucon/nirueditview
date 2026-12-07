@@ -1,3 +1,24 @@
+# NIRUEDITVIEW 0.5.0 (Unreleased, p5-kit)
+
+- The NIRUX key standard (NIRUKIT 0.6.0 `keys`): the keys are read from
+  one key table per file kind (a picture or a PDF), and the help (`?`,
+  `F1`) is drawn from the same table, so the help and the keys can no
+  longer drift apart. The help now has sections (General, Browse, Edit the
+  picture or PDF, Save, Mouse) and shows the keys of the open file only.
+- New: `/` opens find in a PDF (as `Ctrl+F`). Every key works as before:
+  `Q` and `Esc` still quit (after closing a tool, the find bar, details,
+  the gallery or full screen), `Ctrl+Q` and `Ctrl+W` quit, and keys that
+  are not letters still work with Ctrl or Shift held (`Ctrl+Right`,
+  `Shift+Space`); the keypad's `+` and `-` zoom as before.
+- The message shown over the picture in full screen and in the slideshow
+  is NIRUKIT's toast: the same place (bottom centre) and look (a card with
+  a coloured dot) as in the other NIRUX apps.
+- HiDPI: the text and everything sized by it follow NIRUKIT's scale
+  (`NIRU_UI_SCALE`, `ui_scale` in `~/.config/niruwm/appearance.toml`, or
+  `Xft.dpi`); at scale 1 nothing changes.
+- Golden images: 36 of 42 identical pixel for pixel; the help (three
+  themes) and the slideshow toast (three themes) changed as intended.
+
 # NIRUEDITVIEW 0.4.0
 
 - Built on the X layer of NIRUKIT: files dropped on the window (XDND), the

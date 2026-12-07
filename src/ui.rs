@@ -4,50 +4,27 @@ use crate::canvas::{Draw, Rect};
 use crate::jobs::Job;
 use crate::{pdf, picture, theme};
 
-const HELP: &[(&str, &str)] = &[
-    ("Right, Space, PgDn", "next picture (or page)"),
-    ("Left, Backspace, PgUp", "previous"),
-    ("[  ]", "previous and next file"),
-    ("Home, End", "first and last"),
-    ("Wheel, + -", "zoom (PDF: wheel scrolls, Ctrl+wheel zooms)"),
-    ("0   1   W", "fit, actual size, fit width"),
-    ("Drag", "move around; a click at the edge turns the page"),
-    ("Double click, F", "full screen"),
-    ("G", "gallery"),
-    ("S, F5", "slideshow (Space pauses, + - pace)"),
-    ("I", "details: size, date, camera"),
-    ("O", "sort by name, date or size"),
-    ("Delete", "move to the trash (asks first)"),
-    ("Ctrl+C", "copy the picture (PDF: the text chosen)"),
-    ("Shift+W", "make the picture the wallpaper"),
-    ("", ""),
-    ("R  Shift+R", "rotate right, left"),
-    ("H  V", "mirror, flip upside down"),
-    ("C", "crop: drag a frame, Enter"),
-    ("P  A  B", "pen, arrow, box"),
-    ("T", "text"),
-    ("X", "pixelate (faces, numbers)"),
-    ("K   ,  .", "ink colour, thinner, thicker"),
-    ("Ctrl+R", "resize"),
-    ("L", "light: brightness (Up Down), contrast (Left Right)"),
-    ("Z", "straighten: Left Right turn, Enter cuts"),
-    ("Ctrl+Z  Ctrl+Y", "undo, redo"),
-    ("Ctrl+S", "save a copy (name-edited)"),
-    ("Ctrl+Shift+S", "replace the original (asks first)"),
-    ("E", "save as jpg (with a quality), png or webp"),
-    ("Ctrl+L", "save a copy without location and camera"),
-    ("", ""),
-    ("PDF: S", "put your signature (Shift+S: a new one)"),
-    ("PDF: T  D  X", "text, today's date, a cross"),
-    ("PDF: drag, corner", "move, resize; Delete removes"),
-    ("PDF: Ctrl+S", "save a signed copy (name-signed.pdf)"),
-    ("PDF: Ctrl+F", "find text: Enter next, Shift+Enter back"),
-    ("PDF: Shift+drag", "choose text; Ctrl+C copies it"),
-    ("PDF: E", "fill in the form: click or Tab, Enter"),
-    ("PDF: P", "pages: R turn, Delete, Shift+arrows move"),
-    ("Pages: M  E", "add a PDF at the end, save pages apart"),
-    ("Q, Esc", "quit"),
-];
+/// The help: the key table of the open file (a picture or a PDF), section
+/// by section, then what the mouse does. Built from the same table the
+/// keys are read with, so the two cannot drift apart.
+fn help_rows(map: &nirukit::keys::Keymap<crate::keymap::Act>, pdf: bool) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for sec in map.help() {
+        if !rows.is_empty() {
+            rows.push((String::new(), String::new()));
+        }
+        rows.push((sec.name.to_string(), String::new()));
+        for (k, d) in sec.rows {
+            rows.push((k, d.to_string()));
+        }
+    }
+    rows.push((String::new(), String::new()));
+    rows.push(("Mouse".to_string(), String::new()));
+    for (k, d) in crate::keymap::mouse_help(pdf) {
+        rows.push((k.to_string(), d.to_string()));
+    }
+    rows
+}
 
 impl App {
     pub fn draw(&mut self) {
@@ -571,27 +548,23 @@ impl App {
         }
     }
 
+    /// A message over the picture in full screen: NIRUKIT's toast, the
+    /// same place and look as in every NIRUX app.
     fn toast(&mut self, m: &str, err: bool) {
-        let p = self.pal;
-        let size = self.ui.size(self.font_px);
-        let m = self.ui.ellipsize(m, size, self.cv.tile.w - 80);
-        let tw = self.ui.width(&m, size);
-        let r = Rect::new(
-            (self.cv.tile.w - tw) / 2 - 12,
-            self.cv.tile.h - size.height - 40,
-            tw + 24,
-            size.height + 14,
-        );
-        self.cv.tint(r, p.background, 220);
-        self.cv.frame(r, p.border, 1);
-        self.ui.draw(
-            &mut self.cv,
-            r.x + 12,
-            r.y + 7,
-            &m,
-            size,
-            if err { p.error } else { p.foreground },
-        );
+        let mut th = self.kit_theme.clone();
+        th.font_px = self.font_base;
+        let area = Rect::new(0, 0, self.cv.tile.w, self.cv.tile.h);
+        let tone = if err {
+            nirukit::look::Tone::Error
+        } else {
+            nirukit::look::Tone::Info
+        };
+        let mut f = nirukit::shell::Frame {
+            cv: &mut self.cv,
+            text: &mut self.ui,
+            theme: &th,
+        };
+        nirukit::look::toast(&mut f, area, m, tone);
     }
 
     fn panel(&mut self, r: Rect) {
@@ -705,31 +678,35 @@ impl App {
         let p = self.pal;
         let size = self.ui.size(self.font_px);
         let lh = size.height + 3;
-        let kw = HELP
+        let pdf = matches!(self.doc, Doc::Pdf(_));
+        let help = help_rows(if pdf { &self.keys_pdf } else { &self.keys_pic }, pdf);
+        let help = &help[..];
+        let kw = help
             .iter()
+            .filter(|(_, d)| !d.is_empty())
             .map(|(k, _)| self.ui.width(k, size))
             .max()
             .unwrap_or(0);
-        let dw = HELP
+        let dw = help
             .iter()
             .map(|(_, d)| self.ui.width(d, size))
             .max()
             .unwrap_or(0);
         // One column when it fits, else two, split at the blank line nearest
         // the middle.
-        let one = HELP.len() as i32 * lh + 50 <= self.cv.tile.h - 20;
+        let one = help.len() as i32 * lh + 50 <= self.cv.tile.h - 20;
         let split = if one {
-            HELP.len()
+            help.len()
         } else {
-            (0..HELP.len())
-                .filter(|i| HELP[*i].0.is_empty())
-                .min_by_key(|i| (*i as i32 - HELP.len() as i32 / 2).abs())
-                .unwrap_or(HELP.len() / 2)
+            (0..help.len())
+                .filter(|i| help[*i].0.is_empty())
+                .min_by_key(|i| (*i as i32 - help.len() as i32 / 2).abs())
+                .unwrap_or(help.len() / 2)
         };
-        let cols: Vec<&[(&str, &str)]> = if one {
-            vec![HELP]
+        let cols: Vec<&[(String, String)]> = if one {
+            vec![help]
         } else {
-            vec![&HELP[..split], &HELP[split + 1..]]
+            vec![&help[..split], &help[split + 1..]]
         };
         let col_w = kw + dw + 44;
         let rows = cols.iter().map(|c| c.len()).max().unwrap_or(0) as i32;
@@ -752,7 +729,9 @@ impl App {
                 if y + lh > r.y + r.h {
                     break;
                 }
-                self.ui.draw(&mut self.cv, x, y, k, size, p.foreground);
+                // A section's name has no text beside it.
+                let kc = if d.is_empty() { p.mark() } else { p.foreground };
+                self.ui.draw(&mut self.cv, x, y, k, size, kc);
                 self.ui.draw(&mut self.cv, x + kw + 24, y, d, size, p.muted);
             }
         }

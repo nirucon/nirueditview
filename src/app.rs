@@ -3,6 +3,7 @@
 use crate::canvas::{Canvas, Rect};
 use crate::files::{self, Sort};
 use crate::jobs::{Done, Job, Jobs};
+use crate::keymap::Act;
 use crate::pdftools::{Find, TextSel};
 use crate::text::Text;
 use crate::x::{keys, Win};
@@ -382,6 +383,14 @@ pub struct App {
     pub page_sel: usize,
     pub strip_scroll: i32,
     pub adjust: Option<Adjust>,
+    /// The key tables (NIRUKIT's key standard) for a picture and a PDF;
+    /// the help is drawn from them.
+    pub keys_pic: nirukit::keys::Keymap<Act>,
+    pub keys_pdf: nirukit::keys::Keymap<Act>,
+    /// The base font size before the HiDPI scale.
+    pub font_base: f32,
+    /// The NIRUKIT theme of the last frame (toasts are drawn with it).
+    pub kit_theme: nirukit::theme::Theme,
 }
 
 impl App {
@@ -448,6 +457,10 @@ impl App {
             page_sel: 0,
             strip_scroll: 0,
             adjust: None,
+            keys_pic: crate::keymap::keymap(false),
+            keys_pdf: crate::keymap::keymap(true),
+            font_base: font_px,
+            kit_theme: kit,
         };
         app.open_paths(paths);
         Ok(app)
@@ -1794,15 +1807,36 @@ impl App {
         }
         let is_pdf = matches!(self.doc, Doc::Pdf(_));
         let is_pic = matches!(self.doc, Doc::Pic(_));
-        match (sym, ctrl) {
-            (0x66, true) if is_pdf => self.open_find(),
-            (0x6c, true) if is_pic => self.save_private(),
-            (0x6c, false) if is_pic => self.start_adjust(Adjust::Light {
+        if matches!(sym, keys::RIGHT | keys::LEFT | keys::UP | keys::DOWN) && self.nudge(sym, shift)
+        {
+            return;
+        }
+        let ev = crate::keymap::event(sym, ctrl, shift);
+        let map = if is_pdf {
+            &self.keys_pdf
+        } else {
+            &self.keys_pic
+        };
+        let Some(act) = crate::keymap::lookup(map, &ev) else {
+            self.dirty = false;
+            return;
+        };
+        if !self.act(act, sym, is_pic, is_pdf) {
+            self.dirty = false;
+        }
+    }
+
+    /// Do what a key of the table means; false when it means nothing here.
+    fn act(&mut self, act: Act, sym: u32, is_pic: bool, is_pdf: bool) -> bool {
+        match act {
+            Act::Find if is_pdf => self.open_find(),
+            Act::SavePrivate if is_pic => self.save_private(),
+            Act::Light if is_pic => self.start_adjust(Adjust::Light {
                 brightness: 0,
                 contrast: 0,
             }),
-            (0x7a, false) if is_pic => self.start_adjust(Adjust::Straighten { deg: 0.0 }),
-            (0x65, false) if is_pic => {
+            Act::Straighten if is_pic => self.start_adjust(Adjust::Straighten { deg: 0.0 }),
+            Act::SaveAs if is_pic => {
                 let now = match self.doc.path().and_then(picture::ext).as_deref() {
                     Some("jpg" | "jpeg" | "jpe" | "jfif") => "jpg 90",
                     Some("webp") => "webp",
@@ -1814,22 +1848,22 @@ impl App {
                     now.to_string(),
                 );
             }
-            (0x65, false) if is_pdf => self.toggle_form(),
-            (0x57, false) if is_pic => self.set_wallpaper(),
-            (0x70, false) if is_pdf => self.toggle_pages(),
-            (0x73, true) | (0x53, true) if shift && is_pic => self.ask(
+            Act::Form if is_pdf => self.toggle_form(),
+            Act::Wallpaper if is_pic => self.set_wallpaper(),
+            Act::Pages if is_pdf => self.toggle_pages(),
+            Act::Overwrite if is_pic => self.ask(
                 Ask::Overwrite,
                 "Replace the original? Camera details (EXIF) are not kept. Y replaces, Esc keeps it",
             ),
-            (0x73, true) | (0x53, true) => {
+            Act::SaveCopy | Act::Overwrite => {
                 self.save_copy();
             }
-            (0x7a, true) | (0x5a, true) => self.undo(shift),
-            (0x79, true) => self.undo(true),
-            (0x63, true) => self.copy_to_clipboard(),
-            (0x72, true) if is_pic => self.ask(Ask::Resize, "New size (50%, 1920x1080 or a width):"),
-            (0x71, true) | (0x77, true) => self.want_quit(),
-            (keys::ESCAPE, _) => {
+            Act::Undo => self.undo(false),
+            Act::Redo => self.undo(true),
+            Act::Copy => self.copy_to_clipboard(),
+            Act::Resize if is_pic => self.ask(Ask::Resize, "New size (50%, 1920x1080 or a width):"),
+            Act::Quit => self.want_quit(),
+            Act::Close => {
                 if self.placing.take().is_some()
                     || self.crop.take().is_some()
                     || self.text_sel.take().is_some()
@@ -1849,7 +1883,7 @@ impl App {
                     self.leave_or_quit();
                 }
             }
-            (keys::RETURN | keys::KP_ENTER, _) => {
+            Act::Enter => {
                 if let (Some((a, b)), true) = (self.crop, self.tool == Tool::Crop) {
                     self.crop = None;
                     self.edit(|img| picture::clamp_rect(img, a, b).map(|r| picture::crop(img, r)));
@@ -1859,9 +1893,8 @@ impl App {
                     self.gallery = false;
                 }
             }
-            (0x71, false) => self.want_quit(),
-            (keys::F1, _) | (0x3f, _) => self.help = !self.help,
-            (0x69, false) => {
+            Act::Help => self.help = !self.help,
+            Act::Info => {
                 self.info = !self.info;
                 if let Doc::Pic(d) = &mut self.doc {
                     if self.info && d.xmp_gps.is_none() && d.facts.place.is_none() {
@@ -1869,19 +1902,18 @@ impl App {
                     }
                 }
             }
-            (0x66, false) | (keys::F11, _) => {
+            Act::Fullscreen => {
                 self.win.toggle_fullscreen();
             }
-            (0x67, false) => self.toggle_gallery(),
-            (0xffc2, _) => self.toggle_slides(),
-            (0x73, false) if is_pic => self.toggle_slides(),
-            (0x73, false) if is_pdf => self.start_signature(false),
-            (0x53, false) if is_pdf => self.start_signature(true),
-            (0x74, false) if is_pdf => self.ask(Ask::PdfText, "Text to put on the page:"),
-            (0x64, false) if is_pdf => self.place_text(today(), 11.0),
-            (0x78, false) if is_pdf => self.place_text("X".into(), 14.0),
-            (0x6f, false) => self.resort(),
-            (keys::DELETE, _) => {
+            Act::Gallery => self.toggle_gallery(),
+            Act::Slides if is_pic || sym == 0xffc2 => self.toggle_slides(),
+            Act::Sign if is_pdf => self.start_signature(false),
+            Act::NewSign if is_pdf => self.start_signature(true),
+            Act::PdfText if is_pdf => self.ask(Ask::PdfText, "Text to put on the page:"),
+            Act::Date if is_pdf => self.place_text(today(), 11.0),
+            Act::Cross if is_pdf => self.place_text("X".into(), 14.0),
+            Act::Sort => self.resort(),
+            Act::Delete => {
                 let removed = if let Doc::Pdf(d) = &mut self.doc {
                     d.sel.take().map(|i| d.stamps.remove(i)).is_some()
                 } else {
@@ -1892,57 +1924,55 @@ impl App {
                     self.ask(Ask::Trash, &format!("Move {name} to the trash? Y moves it, Esc keeps it"));
                 }
             }
-            (keys::RIGHT | keys::LEFT | keys::UP | keys::DOWN, _) if self.nudge(sym, shift) => {}
-            (keys::RIGHT | keys::NEXT | 0x20, _) if is_pdf => self.page_step(1, sym == keys::RIGHT),
-            (keys::LEFT | keys::PRIOR | keys::BACKSPACE, _) if is_pdf => self.page_step(-1, sym == keys::LEFT),
-            (keys::DOWN, _) if is_pdf => self.scroll_by(60.0),
-            (keys::UP, _) if is_pdf => self.scroll_by(-60.0),
-            (keys::RIGHT | keys::NEXT | 0x20, _) => self.step(1),
-            (keys::LEFT | keys::PRIOR | keys::BACKSPACE, _) => self.step(-1),
-            (0x5d, _) => self.step(1),
-            (0x5b, _) => self.step(-1),
-            (keys::HOME, _) if is_pdf => self.scroll_to_page(0),
-            (keys::END, _) if is_pdf => self.scroll_to_page(usize::MAX),
-            (keys::HOME, _) => self.go(0),
-            (keys::END, _) => self.go(usize::MAX),
-            (0x2b | 0x3d | keys::KP_ADD, _) => self.set_zoom(self.zoom * 1.25),
-            (0x2d | keys::KP_SUBTRACT, _) => self.set_zoom(self.zoom / 1.25),
-            (0x30, false) => {
+            Act::Next if is_pdf => self.page_step(1, sym == keys::RIGHT),
+            Act::Prev if is_pdf => self.page_step(-1, sym == keys::LEFT),
+            Act::Down if is_pdf => self.scroll_by(60.0),
+            Act::Up if is_pdf => self.scroll_by(-60.0),
+            Act::Next | Act::NextFile => self.step(1),
+            Act::Prev | Act::PrevFile => self.step(-1),
+            Act::First if is_pdf => self.scroll_to_page(0),
+            Act::Last if is_pdf => self.scroll_to_page(usize::MAX),
+            Act::First => self.go(0),
+            Act::Last => self.go(usize::MAX),
+            Act::ZoomIn => self.set_zoom(self.zoom * 1.25),
+            Act::ZoomOut => self.set_zoom(self.zoom / 1.25),
+            Act::Fit => {
                 self.fit = true;
                 self.refit();
             }
-            (0x31, false) => self.set_zoom(1.0),
-            (0x77, false) if is_pdf => {
+            Act::Actual => self.set_zoom(1.0),
+            Act::FitWidth if is_pdf => {
                 self.fit = true;
                 self.refit();
             }
-            (0x72, false) if is_pic => self.edit(|i| Some(picture::rotate(i, 1))),
-            (0x52, false) if is_pic => self.edit(|i| Some(picture::rotate(i, 3))),
-            (0x68, false) if is_pic => self.edit(|i| Some(picture::flip(i, true))),
-            (0x76, false) if is_pic => self.edit(|i| Some(picture::flip(i, false))),
-            (0x63, false) if is_pic => self.set_tool(Tool::Crop),
-            (0x70, false) if is_pic => self.set_tool(Tool::Pen),
-            (0x61, false) if is_pic => self.set_tool(Tool::Arrow),
-            (0x62, false) if is_pic => self.set_tool(Tool::Box),
-            (0x74, false) if is_pic => self.set_tool(Tool::Text),
-            (0x78, false) if is_pic => self.set_tool(Tool::Blur),
-            (0x6b, false) => {
+            Act::RotateRight if is_pic => self.edit(|i| Some(picture::rotate(i, 1))),
+            Act::RotateLeft if is_pic => self.edit(|i| Some(picture::rotate(i, 3))),
+            Act::Mirror if is_pic => self.edit(|i| Some(picture::flip(i, true))),
+            Act::Flip if is_pic => self.edit(|i| Some(picture::flip(i, false))),
+            Act::Crop if is_pic => self.set_tool(Tool::Crop),
+            Act::Pen if is_pic => self.set_tool(Tool::Pen),
+            Act::Arrow if is_pic => self.set_tool(Tool::Arrow),
+            Act::Box if is_pic => self.set_tool(Tool::Box),
+            Act::TextTool if is_pic => self.set_tool(Tool::Text),
+            Act::Blur if is_pic => self.set_tool(Tool::Blur),
+            Act::Ink => {
                 self.ink = (self.ink + 1) % INKS.len();
                 let m = format!("Ink: {}", INKS[self.ink].1);
                 self.flash(&m, false);
             }
-            (0x2c, false) => {
+            Act::Thinner => {
                 self.width = (self.width - 1.0).max(1.0);
                 let m = format!("Line {} px", self.width);
                 self.flash(&m, false);
             }
-            (0x2e, false) => {
+            Act::Thicker => {
                 self.width = (self.width + 1.0).min(40.0);
                 let m = format!("Line {} px", self.width);
                 self.flash(&m, false);
             }
-            _ => self.dirty = false,
+            _ => return false,
         }
+        true
     }
 
     fn leave_or_quit(&mut self) {
@@ -2570,6 +2600,15 @@ impl nirukit::shell::App for App {
         let pal = theme::from_kit(&th.palette);
         if pal != self.pal {
             self.pal = pal;
+            self.dirty = true;
+        }
+        if *th != self.kit_theme {
+            self.kit_theme = th.clone();
+        }
+        // HiDPI: the text and everything sized by it follow the scale.
+        let font_px = self.font_base * nirukit::look::scale();
+        if font_px != self.font_px {
+            self.font_px = font_px;
             self.dirty = true;
         }
         if self.dirty {
