@@ -1,4 +1,4 @@
-# NIRUEDITVIEW 0.5.0 (Unreleased, p5-kit)
+# NIRUEDITVIEW 0.5.0 (2026-12-07)
 
 - The NIRUX key standard (NIRUKIT 0.6.0 `keys`): the keys are read from
   one key table per file kind (a picture or a PDF), and the help (`?`,
