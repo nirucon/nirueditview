@@ -15,9 +15,11 @@ jobs:
       - name: Install X11, Poppler and test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xdotool xclip ffmpeg poppler-utils fonts-liberation fonts-dejavu-core python3
+          sudo apt-get install -y xvfb x11-utils xdotool xclip ffmpeg poppler-utils fonts-liberation fonts-dejavu-core python3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked -- --test-threads=1
       - run: cargo build --release --locked
       - run: sh tests/xvfb.sh target/release/nirueditview
+      - name: A file dropped from another program (XDND)
+        run: sh tests/drop.sh

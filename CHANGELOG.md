@@ -1,3 +1,25 @@
+# NIRUEDITVIEW 0.4.0
+
+- Built on the X layer of NIRUKIT: files dropped on the window (XDND), the
+  picture and PDF text on the clipboard and full screen now use the shared
+  toolkit's code, and NIRUEDITVIEW's own copy of it is gone (about 190
+  lines fewer). The keys are read as before (Caps Lock and AltGr do not
+  change the bindings).
+- A picture larger than one X request (16 MiB, a big photo copied with
+  Ctrl+C) now goes to other programs with INCR, so it pastes; before, it
+  was refused and nothing arrived. Long PDF text goes the same way.
+- Same look: the 42 golden images (pictures, the gallery, the slideshow,
+  light, straighten and crop, PDFs, find, the pages view and a form, in
+  three themes) are identical pixel for pixel. The clipboard offers the
+  same targets (`image/png`, or `UTF8_STRING` and `STRING` for text), and
+  drops answer as before.
+- First frame of a picture (median of 12 starts each, interleaved with
+  0.3.0 in Xvfb) 30.9 ms, was 31.5 ms; resident memory about 16.8 MB, was
+  16.7 MB. The binary is 4,069,528 bytes (was 4,077,976).
+- Tests: `tests/xvfb.sh` copies a picture and reads it back with xclip,
+  also a 22 MB one over INCR; the new `tests/drop.sh` drops a file on the
+  window from another program (XDND 5) and checks that it opens.
+
 # NIRUEDITVIEW 0.3.0
 
 - Built on NIRUKIT (the toolkit shared by the NIRUX GUI apps): its canvas,

@@ -4,8 +4,10 @@
 # date put where they were clicked, on a plain and on a rotated page, and
 # saved as a signed copy that keeps the original bytes. Then: light and
 # straighten, save as another format, a copy without location, the
-# wallpaper; on PDFs find, select and copy text, the pages view (turn,
-# remove, add a PDF, save, save a range) and filling in a form.
+# wallpaper; a picture copied and read back by xclip (also one larger
+# than one X request, over INCR); on PDFs find, select and copy text, the
+# pages view (turn, remove, add a PDF, save, save a range) and filling in
+# a form.
 # Needs Xvfb, xdotool, xclip, ffmpeg (ffprobe), poppler (pdftoppm, pdfinfo,
 # pdftotext) and python3. Usage: tests/xvfb.sh PATH/TO/nirueditview [SHOTS-DIR]
 # (XVFB_DISPLAY=N picks the display number).
@@ -177,6 +179,39 @@ key W
 wait_for 5 test -f "$SB/wallpaper.log" || fail "Shift+W did not call niruwallpaper"
 grep -qx "set $P/phone-private.jpg" "$SB/wallpaper.log" || fail "wallpaper: $(cat "$SB/wallpaper.log")"
 echo "wallpaper via niruwallpaper set ok"
+stop
+
+# --- a picture on the clipboard, read back by xclip; a large one over INCR ---
+# NIRUEDITVIEW offers TARGETS and image/png; other programs read the same
+# pixels. A picture larger than one X request (16 MiB) goes with INCR.
+raw() { ffmpeg -loglevel error -i "$1" -f rawvideo -pix_fmt rgb24 - | md5sum; }
+targets() { xclip -o -selection clipboard -t TARGETS 2>/dev/null | tr '\n' ' '; }
+start "$P/a2.png"
+key ctrl+c
+wait_for 5 sh -c '[ "$(xclip -o -selection clipboard -t TARGETS 2>/dev/null | tr "\n" " ")" = "TARGETS image/png " ]' \
+  || fail "picture targets: $(targets)"
+xclip -o -selection clipboard -t image/png > "$SB/clip.png" || fail "xclip read no picture"
+[ "$(raw "$SB/clip.png")" = "$(raw "$P/a2.png")" ] || fail "the pasted picture differs"
+stop
+# Noise does not compress: about 17 MB as RGB, more as the RGBA copy.
+python3 - "$SB/big.png" <<'PY'
+import os, struct, sys, zlib
+w, h = 2600, 2200
+def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+rows = b"".join(b"\0" + os.urandom(w * 3) for _ in range(h))
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+PY
+start "$SB/big.png"
+sleep 1
+key ctrl+c
+wait_for 15 sh -c '[ "$(xclip -o -selection clipboard -t TARGETS 2>/dev/null | tr "\n" " ")" = "TARGETS image/png " ]' \
+  || fail "large picture targets: $(targets)"
+xclip -o -selection clipboard -t image/png > "$SB/big-clip.png" || fail "xclip read no large picture"
+n=$(wc -c < "$SB/big-clip.png")
+[ "$n" -gt 16777216 ] || fail "the large picture is only $n bytes (not over INCR)"
+[ "$(raw "$SB/big-clip.png")" = "$(raw "$SB/big.png")" ] || fail "the large pasted picture differs"
+echo "picture on the clipboard ok (small, and $n bytes over INCR)"
 stop
 
 # --- PDF: find, select and copy ----------------------------------------------

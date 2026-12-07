@@ -5,11 +5,13 @@ use crate::files::{self, Sort};
 use crate::jobs::{Done, Job, Jobs};
 use crate::pdftools::{Find, TextSel};
 use crate::text::Text;
-use crate::x::{keys, Atoms, Win};
+use crate::x::{keys, Win};
 use crate::{forms, pdf, pdfpages, pdftext, picture, theme};
 use image::RgbaImage;
+use nirukit::clip::{self, Offer};
 use nirukit::shell::Redraw;
-use nirukit::x::X;
+use nirukit::x::{Ext, X};
+use nirukit::xdnd::{DropEv, Target};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -326,8 +328,10 @@ pub const INKS: [(u32, &str); 5] = [
 
 pub struct App {
     pub win: Win,
-    /// The atoms NIRUKIT does not know, once the window exists.
-    pub atoms: Option<Atoms>,
+    /// The atoms of selections and drag and drop, once the window exists.
+    pub ext: Option<Ext>,
+    /// A drag over the window (XDND).
+    pub drop: Target,
     pub cv: Canvas,
     pub ui: Text,
     pub sans: Text,
@@ -395,7 +399,8 @@ impl App {
                 title: "NIRUEDITVIEW".into(),
                 ..Win::default()
             },
-            atoms: None,
+            ext: None,
+            drop: Target::new(),
             cv: Canvas::new(800, 600),
             ui,
             sans,
@@ -1620,41 +1625,32 @@ impl App {
     /// The X events NIRUKIT's shell leaves to the app: keys with their raw
     /// state, the mouse, closing, drops and pastes of a picture.
     fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
-        let a = self.atoms.as_ref()?;
+        let ext = self.ext?;
+        if let Some(d) = self.drop.handle(x, ev) {
+            match d {
+                // Every drop is welcome (copy).
+                DropEv::Position { .. } => self.drop.status(x, true, false, ext.xdnd_copy),
+                // Ask for the files and say it is done at once, as always;
+                // the data still comes.
+                DropEv::Drop { time } => {
+                    self.drop.fetch(x, ext.uri_list, time);
+                    self.drop.finish(x, true, ext.xdnd_copy);
+                }
+                DropEv::Data { data, .. } => {
+                    let paths = clip::parse_uri_list(&data.unwrap_or_default()).0;
+                    self.dropped(paths);
+                }
+                DropEv::Enter { .. } | DropEv::Leave => {}
+            }
+            self.advance();
+            return Some(self.redraw());
+        }
         match ev {
             Event::ClientMessage(e) => {
                 let d = e.data.as_data32();
                 if e.type_ == x.atoms.wm_protocols && d[0] == x.atoms.wm_delete {
                     self.want_quit();
-                } else if e.type_ == a.xdnd_position {
-                    crate::x::send_client(x, d[0], a.xdnd_status, [x.win, 1, 0, 0, a.xdnd_copy]);
-                } else if e.type_ == a.xdnd_drop {
-                    crate::x::request_drop(x, a, d[2]);
-                    crate::x::send_client(x, d[0], a.xdnd_finished, [x.win, 1, a.xdnd_copy, 0, 0]);
                 }
-            }
-            Event::SelectionNotify(e) if e.property == a.dnd_prop => {
-                let data = crate::x::take_drop(x, a);
-                let paths = crate::x::parse_uris(&data);
-                if let Some(p) = paths.first() {
-                    if self.pad.is_some() && picture::is_picture(p) {
-                        let p = p.clone();
-                        self.signature_from(&p);
-                    } else if self.pages_view && picture::is_pdf(p) {
-                        for p in paths.clone() {
-                            self.merge(&p);
-                        }
-                    } else if !self.doc.modified() {
-                        self.open_paths(paths);
-                        self.refit();
-                    } else {
-                        self.flash("Save or undo the changes first", true);
-                    }
-                }
-                self.dirty = true;
-            }
-            Event::SelectionRequest(e) => {
-                crate::x::answer(x, a, e, &self.clip_png, &self.clip_text);
             }
             Event::KeyPress(e) => {
                 let sym = crate::x::keysym(x, e.detail, e.state);
@@ -1669,11 +1665,29 @@ impl App {
             Event::MotionNotify(e) => self.motion(e.event_x as i32, e.event_y as i32),
             _ => return None,
         }
-        if let Some(a) = &self.atoms {
-            self.win.apply(x, a);
-        }
         self.advance();
         Some(self.redraw())
+    }
+
+    /// Files dropped on the window: a signature picture, PDF pages to
+    /// merge, or what to open.
+    fn dropped(&mut self, paths: Vec<PathBuf>) {
+        if let Some(p) = paths.first() {
+            if self.pad.is_some() && picture::is_picture(p) {
+                let p = p.clone();
+                self.signature_from(&p);
+            } else if self.pages_view && picture::is_pdf(p) {
+                for p in paths.clone() {
+                    self.merge(&p);
+                }
+            } else if !self.doc.modified() {
+                self.open_paths(paths);
+                self.refit();
+            } else {
+                self.flash("Save or undo the changes first", true);
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn want_quit(&mut self) {
@@ -2603,10 +2617,32 @@ impl nirukit::shell::App for App {
     }
 
     fn opened(&mut self, x: &mut X) {
-        if let Ok(a) = Atoms::intern(x) {
-            let _ = a.setup(x);
-            self.atoms = Some(a);
+        self.ext = Some(x.ext());
+        let _ = x.set_xdnd_aware(x.win);
+    }
+
+    fn take_fullscreen(&mut self) -> Option<bool> {
+        let w = &mut self.win;
+        (w.fullscreen != w.sent_fullscreen).then(|| {
+            w.sent_fullscreen = w.fullscreen;
+            w.fullscreen
+        })
+    }
+
+    /// The clipboard: the PNG bytes of a picture, or text from a PDF when
+    /// there is text. A picture larger than one request goes with INCR.
+    fn update(&mut self, x: &mut X) -> Redraw {
+        if std::mem::take(&mut self.win.claim_clipboard) {
+            if let Some(ext) = self.ext {
+                let offer = if self.clip_text.is_empty() {
+                    Offer::png(&ext, std::mem::take(&mut self.clip_png))
+                } else {
+                    Offer::text(&ext, &self.clip_text)
+                };
+                let _ = x.own_selection(x.atoms.clipboard, offer);
+            }
         }
+        Redraw::None
     }
 
     fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
@@ -2623,7 +2659,7 @@ pub fn run(paths: Vec<PathBuf>, started: Instant) -> Result<(), String> {
     let mut app = App::new(paths)?;
     let opts = nirukit::shell::Opts {
         title: "NIRUEDITVIEW",
-        class: "nirueditview",
+        class: "nirueditview\0NIRUEDITVIEW",
         size: (w as u16, h as u16),
         pos: (0, 0),
         min: (1, 1),

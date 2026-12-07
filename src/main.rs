@@ -50,7 +50,8 @@ fn main() -> ExitCode {
         .map(|a| {
             // A file:// address from a file manager.
             if a.starts_with("file://") {
-                x::parse_uris(a.as_bytes())
+                nirukit::clip::parse_uri_list(a.as_bytes())
+                    .0
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| a.into())
