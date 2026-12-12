@@ -1,3 +1,16 @@
+# NIRUEDITVIEW 0.6.0 (2026-12-12)
+
+Nirufont via NIRUKIT 0.11.0; old fonts remain the fallback. The text is
+drawn in Nirufont Mono (NIRUKIT's font pattern: Nirufont Mono,
+JetBrainsMono Nerd Font, JetBrains Mono, DejaVu Sans Mono) when Nirufont
+is installed; without it the app looks as before. A `font_path` the user
+set still wins.
+
+- The window text is Nirufont Mono. Text stamped on PDFs and form fields
+  is unchanged: it is still drawn in a sans-serif with Helvetica's
+  measures (Liberation Sans) and written as Helvetica, so documents stay
+  portable.
+
 # NIRUEDITVIEW 0.5.0 (2026-12-07)
 
 - The NIRUX key standard (NIRUKIT 0.6.0 `keys`): the keys are read from

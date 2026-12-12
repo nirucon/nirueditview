@@ -504,7 +504,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "nirueditview"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "image",
@@ -518,12 +518,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nirufont-icons"
+version = "0.1.0"
+source = "git+https://github.com/nirucon/nirufont?tag=v0.1.0#5a1d22797073af51c67d63cde1c6739b36488b07"
+
+[[package]]
 name = "nirukit"
-version = "0.6.0"
-source = "git+https://github.com/nirucon/nirukit?tag=v0.6.0#c6832f28f0ca2f59e7756c3fc2abba467381a954"
+version = "0.11.0"
+source = "git+https://github.com/nirucon/nirukit?tag=v0.11.0#b83fa55c951c28262b5c44bd6b1d326a21a498d1"
 dependencies = [
  "ab_glyph",
  "libc",
+ "nirufont-icons",
  "toml",
  "x11rb",
 ]
