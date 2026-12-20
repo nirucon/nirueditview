@@ -14,11 +14,18 @@ pub enum Job {
         path: PathBuf,
         preload: bool,
     },
-    /// Draw page `page` (0-based) at `dpi`.
+    /// Draw page `page` (0-based) at `dpi`. `gen` is the document's
+    /// generation (bumped when an annotation changes the file).
     Page {
         path: PathBuf,
         page: usize,
         dpi: u32,
+        gen: u64,
+    },
+    /// Read the outline, links and annotations of a PDF.
+    Model {
+        path: PathBuf,
+        gen: u64,
     },
     Thumb {
         path: PathBuf,
@@ -38,6 +45,7 @@ impl Job {
         match self {
             Job::Picture { preload: false, .. } | Job::Wallpaper { .. } => 0,
             Job::Page { .. } | Job::Words { .. } => 1,
+            Job::Model { .. } => 2,
             Job::Thumb { .. } => 2,
             Job::Picture { preload: true, .. } => 3,
         }
@@ -46,7 +54,8 @@ impl Job {
 
 pub enum Done {
     Picture(PathBuf, Result<crate::picture::Picture, String>),
-    Page(PathBuf, usize, u32, Result<crate::pdf::Raster, String>),
+    Page(PathBuf, usize, u32, u64, Result<crate::pdf::Raster, String>),
+    Model(PathBuf, u64, Result<crate::pdfmodel::Model, String>),
     Thumb(PathBuf, Option<image::RgbaImage>),
     Words(PathBuf, Result<crate::pdftext::Words, String>),
     Wallpaper(PathBuf, Result<(), String>),
@@ -137,11 +146,23 @@ impl Jobs {
                         Job::Picture { path, .. } => {
                             Done::Picture(path.clone(), crate::picture::load(path))
                         }
-                        Job::Page { path, page, dpi } => Done::Page(
+                        Job::Page {
+                            path,
+                            page,
+                            dpi,
+                            gen,
+                        } => Done::Page(
                             path.clone(),
                             *page,
                             *dpi,
+                            *gen,
                             crate::pdf::render(path, page + 1, *dpi),
+                        ),
+                        Job::Model { path, gen } => Done::Model(
+                            path.clone(),
+                            *gen,
+                            crate::pdf::info(path)
+                                .and_then(|i| crate::pdfmodel::read(path, &i.pages)),
                         ),
                         Job::Thumb { path } => {
                             Done::Thumb(path.clone(), crate::files::thumbnail(path))
@@ -185,5 +206,95 @@ impl Jobs {
         if let Ok(mut g) = self.queue.0.lock() {
             g.jobs.retain(|j| !f(j));
         }
+    }
+}
+
+/// What a background task says: how far it is, or that it is done.
+pub enum TaskMsg {
+    Progress(usize, usize, String),
+    Done(Result<TaskOut, String>),
+}
+
+/// The end of a task: what to tell, a file to show, whether the folder
+/// changed.
+#[derive(Debug, Default)]
+pub struct TaskOut {
+    pub message: String,
+    pub open: Option<PathBuf>,
+    pub refresh: bool,
+}
+
+/// One longer piece of work (OCR, a batch, a smaller copy, redaction) on a
+/// thread of its own, with its progress shown and Esc to stop it where it
+/// can stop.
+pub struct Task {
+    pub label: String,
+    pub done: usize,
+    pub total: usize,
+    pub step: String,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: Receiver<TaskMsg>,
+}
+
+/// Tells the window how far a task is.
+pub struct Progress {
+    tx: Sender<TaskMsg>,
+    waker: nirukit::shell::Waker,
+}
+
+impl Progress {
+    pub fn set(&self, done: usize, total: usize, step: &str) {
+        let _ = self
+            .tx
+            .send(TaskMsg::Progress(done, total, step.to_string()));
+        self.waker.wake();
+    }
+}
+
+impl Task {
+    pub fn spawn(
+        label: &str,
+        f: impl FnOnce(&Progress, &std::sync::atomic::AtomicBool) -> Result<TaskOut, String>
+            + Send
+            + 'static,
+    ) -> Task {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = cancel.clone();
+        let waker = nirukit::shell::waker();
+        let _ = std::thread::Builder::new()
+            .name("nirueditview-task".into())
+            .spawn(move || {
+                let p = Progress {
+                    tx: tx.clone(),
+                    waker,
+                };
+                let r = f(&p, &c);
+                let _ = tx.send(TaskMsg::Done(r));
+                waker.wake();
+            });
+        Task {
+            label: label.to_string(),
+            done: 0,
+            total: 0,
+            step: String::new(),
+            cancel,
+            rx,
+        }
+    }
+
+    /// Take what came; the result when the task is done.
+    pub fn poll(&mut self) -> Option<Result<TaskOut, String>> {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                TaskMsg::Progress(d, t, s) => {
+                    self.done = d;
+                    self.total = t;
+                    self.step = s;
+                }
+                TaskMsg::Done(r) => return Some(r),
+            }
+        }
+        None
     }
 }

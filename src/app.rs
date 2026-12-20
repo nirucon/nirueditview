@@ -7,7 +7,7 @@ use crate::keymap::Act;
 use crate::pdftools::{Find, TextSel};
 use crate::text::Text;
 use crate::x::{keys, Win};
-use crate::{forms, pdf, pdfpages, pdftext, picture, theme};
+use crate::{annots, forms, pdf, pdfmodel, pdfops, pdfpages, pdftext, picture, state, theme};
 use image::RgbaImage;
 use nirukit::clip::{self, Offer};
 use nirukit::shell::Redraw;
@@ -72,11 +72,20 @@ pub struct PageRaster {
 
 pub struct PdfDoc {
     pub path: PathBuf,
+    /// The file Poppler and lopdf read: the PDF itself, an unlocked copy
+    /// of a password-protected one, or the working copy that annotations
+    /// are written to (private temporary files, removed when it closes).
+    pub src: PathBuf,
     pub info: pdf::Info,
-    /// Each page's top, in points from the top of the first page.
+    /// Each page's top and left, in points from the top-left corner of the
+    /// first page (two pages side by side share a top).
     pub tops: Vec<f64>,
+    pub lefts: Vec<f64>,
     pub total_h: f64,
+    /// The width of the widest row of pages.
     pub max_w: f64,
+    /// Two pages side by side.
+    pub spread: bool,
     pub pages: HashMap<usize, PageRaster>,
     pub stamps: Vec<pdf::Stamp>,
     pub sel: Option<usize>,
@@ -89,27 +98,54 @@ pub struct PdfDoc {
     pub plan: Option<pdfpages::Plan>,
     pub plan_undo: Vec<pdfpages::Plan>,
     pub strip: HashMap<(PathBuf, usize), PageRaster>,
+    /// Outline, links and annotations, read after the first page is shown.
+    pub model: Option<pdfmodel::Model>,
+    pub model_asked: bool,
+    /// Bumped when `src` changes, so pages drawn before are let go.
+    pub gen: u64,
+    /// The length of the working copy before each annotation change (cut
+    /// back to it to undo), and what was cut (to redo).
+    pub hist: Vec<u64>,
+    pub redo: Vec<Vec<u8>>,
+    /// Areas to remove for real when saved (page, shown points).
+    pub redactions: Vec<(usize, [f64; 4])>,
+    /// What was done last, to undo in order.
+    pub acts: Vec<PdfAct>,
+    /// The password the PDF opened with: saved copies get it too.
+    pub password: Option<String>,
+    pub temps: Vec<PathBuf>,
+    /// The page to show once the zoom is known (where it was left).
+    pub goto: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfAct {
+    Stamp,
+    Annot,
+    Redact,
+}
+
+impl Drop for PdfDoc {
+    fn drop(&mut self) {
+        for t in &self.temps {
+            let _ = std::fs::remove_file(t);
+        }
+    }
 }
 
 impl PdfDoc {
     pub const GAP: f64 = 14.0;
 
-    fn new(path: PathBuf, info: pdf::Info) -> Self {
-        let mut tops = Vec::new();
-        let mut y = 0.0;
-        let mut max_w: f64 = 1.0;
-        for p in &info.pages {
-            tops.push(y);
-            let (w, h) = p.shown();
-            y += h + Self::GAP;
-            max_w = max_w.max(w);
-        }
-        Self {
+    fn new(path: PathBuf, src: PathBuf, info: pdf::Info) -> Self {
+        let mut d = Self {
             path,
+            src,
             info,
-            tops,
-            total_h: (y - Self::GAP).max(1.0),
-            max_w,
+            tops: Vec::new(),
+            lefts: Vec::new(),
+            total_h: 1.0,
+            max_w: 1.0,
+            spread: false,
             pages: HashMap::new(),
             stamps: Vec::new(),
             sel: None,
@@ -119,7 +155,60 @@ impl PdfDoc {
             plan: None,
             plan_undo: Vec::new(),
             strip: HashMap::new(),
+            model: None,
+            model_asked: false,
+            gen: 1,
+            hist: Vec::new(),
+            redo: Vec::new(),
+            redactions: Vec::new(),
+            acts: Vec::new(),
+            password: None,
+            temps: Vec::new(),
+            goto: None,
+        };
+        d.relayout();
+        d
+    }
+
+    /// Place the pages: one under the other, or two side by side (the
+    /// first page alone on the right, as a book opens).
+    pub fn relayout(&mut self) {
+        let n = self.info.pages.len();
+        let sizes: Vec<(f64, f64)> = self.info.pages.iter().map(|p| p.shown()).collect();
+        // Side by side: pages 1 and 2, 3 and 4, ... each pair centred.
+        let rows: Vec<Vec<usize>> = if self.spread && n > 1 {
+            (0..n)
+                .step_by(2)
+                .map(|i| (i..(i + 2).min(n)).collect())
+                .collect()
+        } else {
+            (0..n).map(|i| vec![i]).collect()
+        };
+        let row_w = |r: &[usize]| {
+            r.iter().map(|&i| sizes[i].0).sum::<f64>() + Self::GAP * (r.len() as f64 - 1.0)
+        };
+        let max_w = rows.iter().map(|r| row_w(r)).fold(1.0, f64::max);
+        self.tops = vec![0.0; n];
+        self.lefts = vec![0.0; n];
+        let mut y = 0.0;
+        for r in &rows {
+            let h = r.iter().map(|&i| sizes[i].1).fold(0.0, f64::max);
+            let mut x = (max_w - row_w(r)) / 2.0;
+            for &i in r {
+                self.tops[i] = y;
+                self.lefts[i] = x;
+                x += sizes[i].0 + Self::GAP;
+            }
+            y += h + Self::GAP;
         }
+        self.total_h = (y - Self::GAP).max(1.0);
+        self.max_w = max_w;
+    }
+
+    /// A file this document reads or read (the PDF, an unlocked copy, the
+    /// working copy): results for it are still wanted.
+    pub fn is_mine(&self, p: &Path) -> bool {
+        self.path == p || self.src == p || self.temps.iter().any(|t| t == p)
     }
 
     pub fn fields_changed(&self) -> bool {
@@ -134,20 +223,42 @@ impl PdfDoc {
             .is_some_and(|p| !p.untouched(self.info.pages.len()))
     }
 
-    pub fn modified(&self) -> bool {
-        !self.stamps.is_empty() || self.fields_changed() || self.plan_changed()
+    pub fn annotated(&self) -> bool {
+        !self.hist.is_empty()
     }
 
-    /// Forget what was added, filled in and moved.
+    pub fn modified(&self) -> bool {
+        !self.stamps.is_empty()
+            || self.fields_changed()
+            || self.plan_changed()
+            || self.annotated()
+            || !self.redactions.is_empty()
+    }
+
+    /// Forget what was added, filled in, moved, annotated and marked.
     pub fn discard(&mut self) {
         self.stamps.clear();
         self.sel = None;
         self.fields = None;
         self.plan = None;
         self.plan_undo.clear();
+        self.redactions.clear();
+        self.acts.clear();
+        if let Some(&first) = self.hist.first() {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&self.src) {
+                let _ = f.set_len(first);
+            }
+            self.hist.clear();
+            self.redo.clear();
+            self.gen += 1;
+            self.pages.clear();
+            self.model = None;
+            self.model_asked = false;
+        }
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Doc {
     Empty(String),
     Loading(PathBuf),
@@ -182,6 +293,18 @@ pub enum Tool {
     Box,
     Text,
     Blur,
+    /// Picture: the colour under the pointer, a click copies it.
+    Pick,
+    /// PDF: drag over text to mark it.
+    Highlight,
+    Underline,
+    Strike,
+    /// PDF: click where a sticky note goes.
+    Note,
+    /// PDF: freehand ink.
+    Draw,
+    /// PDF: drag a box over what is removed when saved.
+    Redact,
 }
 
 impl Tool {
@@ -194,9 +317,50 @@ impl Tool {
             Tool::Box => "box: drag",
             Tool::Text => "text: click where it goes",
             Tool::Blur => "pixelate: drag over it",
+            Tool::Pick => "colour picker: click copies the colour as #rrggbb",
+            Tool::Highlight => "highlight: drag over the text",
+            Tool::Underline => "underline: drag over the text",
+            Tool::Strike => "strike out: drag over the text",
+            Tool::Note => "note: click where it goes",
+            Tool::Draw => "draw: freehand ink on the page",
+            Tool::Redact => "redact: drag a box over what goes; Ctrl+S removes it for real",
         }
     }
+
+    pub fn markup(self) -> Option<annots::Markup> {
+        match self {
+            Tool::Highlight => Some(annots::Markup::Highlight),
+            Tool::Underline => Some(annots::Markup::Underline),
+            Tool::Strike => Some(annots::Markup::StrikeOut),
+            _ => None,
+        }
+    }
+
+    /// A tool of the PDF annotations (K picks their colour).
+    pub fn annotates(self) -> bool {
+        matches!(
+            self,
+            Tool::Highlight | Tool::Underline | Tool::Strike | Tool::Note | Tool::Draw
+        )
+    }
 }
+
+/// Colours of annotations (K): yellow, green, blue, pink, red.
+pub const MARKS: [([f64; 3], &str); 5] = [
+    ([1.0, 0.86, 0.2], "yellow"),
+    ([0.45, 0.85, 0.4], "green"),
+    ([0.4, 0.7, 1.0], "blue"),
+    ([1.0, 0.5, 0.75], "pink"),
+    ([0.9, 0.2, 0.18], "red"),
+];
+
+/// Frame colours (Shift+F, Left and Right): white, black, paper, graphite.
+pub const FRAMES: [([u8; 3], &str); 4] = [
+    ([255, 255, 255], "white"),
+    ([0, 0, 0], "black"),
+    ([244, 239, 230], "paper"),
+    ([40, 40, 44], "graphite"),
+];
 
 pub enum Drag {
     None,
@@ -228,6 +392,17 @@ pub enum Drag {
     Pad,
     /// Choosing text on a PDF (Shift and a drag); the ends are in `text_sel`.
     Select,
+    /// Freehand ink on a PDF page (shown points).
+    PdfLine {
+        page: usize,
+        points: Vec<(f64, f64)>,
+    },
+    /// A box to redact on a PDF page (shown points).
+    PdfRect {
+        page: usize,
+        a: (f64, f64),
+        b: (f64, f64),
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -255,14 +430,63 @@ pub enum Ask {
     Merge,
     /// Pages saved as a file of their own.
     Extract,
+    /// The password of a locked PDF.
+    Password {
+        retry: bool,
+    },
+    /// A password for a locked copy, then the same again.
+    Lock,
+    LockAgain(String),
+    /// Remove the redacted areas for real (yes or no).
+    Redact,
+    /// The text of a new note at a place on a page.
+    Note {
+        page: usize,
+        u: f64,
+        v: f64,
+    },
+    /// The text of a note or the comment of an annotation in the file.
+    Comment(lopdf::ObjectId),
+    /// The text of a watermark.
+    Watermark,
+    /// A value of the batch panel (its row).
+    BatchValue(usize),
+    /// Replace the originals in a batch (yes or no).
+    BatchReplace,
 }
 
 /// A picture edit shown before it is made: brightness and contrast, or
 /// straightening by a small angle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Adjust {
-    Light { brightness: i32, contrast: i32 },
-    Straighten { deg: f64 },
+    Light {
+        brightness: i32,
+        contrast: i32,
+    },
+    Straighten {
+        deg: f64,
+    },
+    /// Saturation (Up Down) and warmth (Left Right).
+    Colour {
+        sat: i32,
+        warm: i32,
+    },
+    /// Blur below 0, sharpen above.
+    Detail {
+        amount: i32,
+    },
+    /// Where (Left Right), how wide (Up Down, % of the width), how strong
+    /// (PgUp PgDn, %).
+    Watermark {
+        place: u8,
+        size: u32,
+        opacity: u32,
+    },
+    /// How wide (Up Down, % of the long side) and its colour (Left Right).
+    Border {
+        width: u32,
+        colour: usize,
+    },
 }
 
 impl Adjust {
@@ -270,6 +494,26 @@ impl Adjust {
         match self {
             Adjust::Straighten { deg } => Adjust::Straighten {
                 deg: deg.clamp(-20.0, 20.0),
+            },
+            Adjust::Colour { sat, warm } => Adjust::Colour {
+                sat: sat.clamp(-100, 100),
+                warm: warm.clamp(-100, 100),
+            },
+            Adjust::Detail { amount } => Adjust::Detail {
+                amount: amount.clamp(-100, 100),
+            },
+            Adjust::Watermark {
+                place,
+                size,
+                opacity,
+            } => Adjust::Watermark {
+                place: place % 5,
+                size: size.clamp(5, 90),
+                opacity: opacity.clamp(10, 100),
+            },
+            Adjust::Border { width, colour } => Adjust::Border {
+                width: width.clamp(1, 25),
+                colour: colour % FRAMES.len(),
             },
             a => a,
         }
@@ -286,6 +530,29 @@ impl Adjust {
             Adjust::Straighten { deg } => format!(
                 "Straighten {deg:+.1}°   (Left Right, Shift finer, Enter applies, Esc cancels)"
             ),
+            Adjust::Colour { sat, warm } => format!(
+                "Saturation {sat:+}   warmth {warm:+}   (Up Down, Left Right, Shift finer, Enter applies)"
+            ),
+            Adjust::Detail { amount } => {
+                let what = match amount {
+                    a if *a < 0 => format!("blur {}", -a),
+                    0 => "unchanged".to_string(),
+                    a => format!("sharpen {a}"),
+                };
+                format!("Detail: {what}   (Left blurs, Right sharpens, Shift finer, Enter applies)")
+            }
+            Adjust::Watermark {
+                place,
+                size,
+                opacity,
+            } => format!(
+                "Watermark {}, {size}% wide, {opacity}% strong   (Left Right place, Up Down size, PgUp PgDn strength, Enter)",
+                picture::WATERMARK_PLACES[*place as usize % 5]
+            ),
+            Adjust::Border { width, colour } => format!(
+                "Frame {width}%, {}   (Up Down width, Left Right colour, Enter applies)",
+                FRAMES[*colour % FRAMES.len()].1
+            ),
         }
     }
 }
@@ -298,6 +565,18 @@ fn adjust_hint(a: Adjust) -> &'static str {
         Adjust::Straighten { .. } => {
             "Left and Right turn the picture (Shift: finer), line it up with the grid, Enter cuts it straight"
         }
+        Adjust::Colour { .. } => {
+            "Up and Down: saturation, Left and Right: cooler or warmer, Shift finer, 0 resets, Enter applies, Esc cancels"
+        }
+        Adjust::Detail { .. } => {
+            "Left blurs, Right sharpens (Shift: finer), 0 resets, Enter applies, Esc cancels"
+        }
+        Adjust::Watermark { .. } => {
+            "Left and Right: where, Up and Down: size, PgUp and PgDn: strength, Enter applies, Esc cancels"
+        }
+        Adjust::Border { .. } => {
+            "Up and Down: width, Left and Right: colour, Enter applies, Esc cancels"
+        }
     }
 }
 
@@ -305,6 +584,8 @@ pub struct Prompt {
     pub ask: Ask,
     pub label: String,
     pub text: String,
+    /// A password: shown as dots, never kept after the answer.
+    pub secret: bool,
 }
 
 pub struct Slides {
@@ -391,6 +672,31 @@ pub struct App {
     pub font_base: f32,
     /// The NIRUKIT theme of the last frame (toasts are drawn with it).
     pub kit_theme: nirukit::theme::Theme,
+    /// The colour of PDF annotations (MARKS).
+    pub mark_ink: usize,
+    /// A panel over the view: outline, annotations, recent files, tools,
+    /// print, batch.
+    pub panel: Option<crate::panels::Panel>,
+    /// Work running in the background (OCR, a batch, a smaller copy...).
+    pub task: Option<crate::jobs::Task>,
+    /// Pictures chosen for a batch (M in the gallery), in order.
+    pub marks: Vec<PathBuf>,
+    /// Where the link under the pointer goes.
+    pub hover: Option<String>,
+    /// The colour under the pointer (colour picker) and where.
+    pub pick: Option<(u32, i32, i32)>,
+    /// The watermark: its text or logo, and the layer drawn from it.
+    pub wm_text: String,
+    pub wm_logo: Option<RgbaImage>,
+    pub wm_layer: Option<RgbaImage>,
+    /// Passwords given this session, so a saved copy opens again.
+    pub passwords: HashMap<PathBuf, String>,
+    /// Where the rows of the panel were drawn (for clicks).
+    pub panel_hits: Vec<(Rect, usize)>,
+    /// A markup tool's drag ended before the words were read.
+    pub pending_markup: bool,
+    /// The side panel's width when the view was last fitted.
+    pub side_was: i32,
 }
 
 impl App {
@@ -461,8 +767,25 @@ impl App {
             keys_pdf: crate::keymap::keymap(true),
             font_base: font_px,
             kit_theme: kit,
+            mark_ink: 0,
+            panel: None,
+            task: None,
+            marks: Vec::new(),
+            hover: None,
+            pick: None,
+            wm_text: String::new(),
+            wm_logo: None,
+            wm_layer: None,
+            passwords: HashMap::new(),
+            panel_hits: Vec::new(),
+            pending_markup: false,
+            side_was: 0,
         };
+        let none = paths.is_empty();
         app.open_paths(paths);
+        if none {
+            app.open_recent();
+        }
         Ok(app)
     }
 
@@ -532,17 +855,12 @@ impl App {
         self.full = None;
         self.fit = true;
         self.scroll = 0.0;
+        self.remember_here();
+        self.hover = None;
+        self.pick = None;
+        self.panel = self.panel.take().filter(|p| p.survives_open());
         if picture::is_pdf(&path) {
-            match pdf::info(&path) {
-                Ok(info) if info.encrypted => {
-                    self.doc = Doc::Empty(format!(
-                        "{} is encrypted (password protected): it cannot be shown here",
-                        name_of(&path)
-                    ))
-                }
-                Ok(info) => self.doc = Doc::Pdf(PdfDoc::new(path.clone(), info)),
-                Err(e) => self.doc = Doc::Empty(format!("{}: {e}", name_of(&path))),
-            }
+            self.open_pdf(path.clone(), None);
         } else if let Some(pic) = self.ready.remove(&path) {
             self.doc = Doc::Pic(pic_doc(path.clone(), pic));
         } else {
@@ -554,8 +872,80 @@ impl App {
         }
         self.win
             .set_title(&format!("{} · NIRUEDITVIEW", name_of(&path)));
+        let page = match &self.doc {
+            Doc::Pdf(d) => d.goto.unwrap_or(0),
+            _ => 0,
+        };
+        state::remember(&path, page);
         self.preload();
         self.dirty = true;
+    }
+
+    /// Open a PDF; one locked with a password is unlocked into a private
+    /// temporary copy (asking for the password when it needs one).
+    pub fn open_pdf(&mut self, path: PathBuf, password: Option<String>) {
+        let goto = state::last_page(&path).filter(|p| *p > 0);
+        let name = name_of(&path);
+        // Poppler cannot read a PDF locked with a password it was not given.
+        let info = match pdf::info(&path) {
+            Err(e) if e.to_lowercase().contains("password") => Ok(pdf::Info {
+                encrypted: true,
+                ..Default::default()
+            }),
+            r => r,
+        };
+        match info {
+            Ok(info) if info.encrypted => {
+                let pw = password
+                    .or_else(|| self.passwords.get(&path).cloned())
+                    .unwrap_or_default();
+                let tmp = pdfops::temp_file("open", "pdf");
+                match pdfops::decrypt_to(&path, &pw, &tmp) {
+                    Ok(pdfops::Locked::Open) => match pdf::info(&tmp) {
+                        Ok(info) => {
+                            let mut d = PdfDoc::new(path.clone(), tmp.clone(), info);
+                            d.temps.push(tmp);
+                            d.goto = goto.filter(|p| *p < d.info.pages.len());
+                            if !pw.is_empty() {
+                                d.password = Some(pw.clone());
+                                self.passwords.insert(path, pw);
+                            }
+                            self.doc = Doc::Pdf(d);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            self.doc = Doc::Empty(format!("{name}: {e}"));
+                        }
+                    },
+                    Ok(pdfops::Locked::NeedPassword) => {
+                        let retry = !pw.is_empty();
+                        self.passwords.remove(&path);
+                        self.doc = Doc::Empty(format!("{name} is locked with a password"));
+                        let label = if retry {
+                            "Wrong password; try again (Esc gives up):".to_string()
+                        } else {
+                            format!("Password for {name}:")
+                        };
+                        self.ask(Ask::Password { retry }, &label);
+                    }
+                    Err(e) => self.doc = Doc::Empty(format!("{name}: {e}")),
+                }
+            }
+            Ok(info) => {
+                let mut d = PdfDoc::new(path.clone(), path, info);
+                d.goto = goto.filter(|p| *p < d.info.pages.len());
+                self.doc = Doc::Pdf(d);
+            }
+            Err(e) => self.doc = Doc::Empty(format!("{name}: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    /// Keep the page a PDF is on (and the file among the recent ones).
+    pub fn remember_here(&self) {
+        if let Doc::Pdf(d) = &self.doc {
+            state::remember(&d.path, self.current_page(d));
+        }
     }
 
     /// Decode the next and previous pictures now, and forget the rest.
@@ -634,10 +1024,12 @@ impl App {
 
     /// A question with an answer already written, to change or keep.
     pub fn ask_with(&mut self, ask: Ask, label: &str, text: String) {
+        let secret = matches!(ask, Ask::Password { .. } | Ask::Lock | Ask::LockAgain(_));
         self.prompt = Some(Prompt {
             ask,
             label: label.to_string(),
             text,
+            secret,
         });
         self.dirty = true;
     }
@@ -653,8 +1045,26 @@ impl App {
     }
 
     pub fn view(&self) -> Rect {
+        let v = self.full_view();
+        let s = self.side_w();
+        Rect::new(v.x + s, v.y, (v.w - s).max(1), v.h)
+    }
+
+    /// The window between the bars, a side panel included.
+    pub fn full_view(&self) -> Rect {
         let b = self.bar_h();
         Rect::new(0, b, self.cv.tile.w, (self.cv.tile.h - 2 * b).max(1))
+    }
+
+    /// The width of a side panel (outline, notes, recent files) beside the
+    /// document; 0 without one.
+    pub fn side_w(&self) -> i32 {
+        match &self.panel {
+            Some(p) if p.side() && !self.gallery && !self.pages_view => {
+                (self.cv.tile.w / 3).clamp(260.min(self.cv.tile.w / 2), 460)
+            }
+            _ => 0,
+        }
     }
 
     /// Fit the picture or the page width, and centre.
@@ -673,7 +1083,18 @@ impl App {
             }
             Doc::Pdf(d) => {
                 if self.fit {
+                    let old = self.zoom;
                     self.zoom = ((v.w as f64 - 40.0) / d.max_w).clamp(0.1, 8.0);
+                    // The same place stays in view.
+                    if old > 0.0 {
+                        self.scroll *= self.zoom / old;
+                    }
+                }
+                if let Some(p) = d.goto {
+                    self.scroll = d.tops[p] * self.zoom;
+                    if let Doc::Pdf(d) = &mut self.doc {
+                        d.goto = None;
+                    }
                 }
                 self.clamp_pan();
             }
@@ -766,7 +1187,7 @@ impl App {
     pub fn page_rect(&self, d: &PdfDoc, i: usize) -> (f64, f64, f64, f64) {
         let v = self.view();
         let (w, h) = d.info.pages[i].shown();
-        let x = self.ox + (d.max_w - w) * self.zoom / 2.0;
+        let x = self.ox + d.lefts[i] * self.zoom;
         let y = v.y as f64 + 20.0 + d.tops[i] * self.zoom - self.scroll;
         (x, y, w * self.zoom, h * self.zoom)
     }
@@ -830,7 +1251,18 @@ impl App {
                     Err(_) => {}
                 }
             }
-            Done::Page(path, page, dpi, Ok(raster)) if dpi == crate::pdftools::STRIP_DPI => {
+            Done::Model(path, gen, r) => {
+                if let Doc::Pdf(d) = &mut self.doc {
+                    if d.is_mine(&path) && d.gen == gen {
+                        match r {
+                            Ok(m) => d.model = Some(m),
+                            Err(_) => d.model = Some(pdfmodel::Model::default()),
+                        }
+                    }
+                }
+                self.model_done();
+            }
+            Done::Page(path, page, dpi, _, Ok(raster)) if dpi == crate::pdftools::STRIP_DPI => {
                 let px = raster
                     .rgb
                     .chunks_exact(3)
@@ -846,14 +1278,22 @@ impl App {
                 };
                 self.strip_done(path, page, r);
             }
-            Done::Words(path, r) => self.words_done(path, r),
+            Done::Words(path, r) => {
+                self.words_done(path, r);
+                if std::mem::take(&mut self.pending_markup) {
+                    let t = self.tool;
+                    if self.apply_markup(t) {
+                        self.text_sel = None;
+                    }
+                }
+            }
             Done::Wallpaper(path, r) => match r {
                 Ok(()) => self.flash(&format!("{} is the wallpaper now", name_of(&path)), false),
                 Err(e) => self.flash(&format!("Wallpaper not set: {e}"), true),
             },
-            Done::Page(path, page, dpi, r) => {
+            Done::Page(path, page, dpi, gen, r) => {
                 if let Doc::Pdf(d) = &mut self.doc {
-                    if d.path == path {
+                    if d.is_mine(&path) && d.gen == gen {
                         match r {
                             Ok(raster) => {
                                 let px = raster
@@ -909,7 +1349,7 @@ impl App {
         [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
     }
 
-    fn edit(&mut self, f: impl FnOnce(&RgbaImage) -> Option<RgbaImage>) {
+    pub fn edit(&mut self, f: impl FnOnce(&RgbaImage) -> Option<RgbaImage>) {
         if let Doc::Pic(d) = &mut self.doc {
             if let Some(next) = f(&d.image) {
                 d.change(next);
@@ -922,6 +1362,14 @@ impl App {
     }
 
     fn undo(&mut self, redo: bool) {
+        if matches!(self.doc, Doc::Pdf(_)) {
+            if redo {
+                self.pdf_redo();
+            } else {
+                self.pdf_undo();
+            }
+            return;
+        }
         if let Doc::Pic(d) = &mut self.doc {
             let (from, to) = if redo {
                 (&mut d.redo, &mut d.undo)
@@ -1016,6 +1464,21 @@ impl App {
             self.win.toggle_fullscreen();
             return;
         }
+        if matches!(self.doc, Doc::Pdf(_)) && self.tool == Tool::None {
+            if self.follow_link(x, y) {
+                return;
+            }
+            if let Some(a) = self.annot_at(x, y) {
+                let i = self
+                    .pdf()
+                    .and_then(|d| d.model.as_ref())
+                    .and_then(|m| m.annots.iter().position(|b| b.id == a.id));
+                if let Some(i) = i {
+                    self.edit_annot(i);
+                }
+                return;
+            }
+        }
         if matches!(self.doc, Doc::Pic(_)) && self.tool == Tool::None {
             let v = self.view();
             if x < v.x + v.w / 7 {
@@ -1052,42 +1515,7 @@ impl App {
                     }
                 }
             }
-            Doc::Pdf(d) if d.plan_changed() => self.save_pages(),
-            Doc::Pdf(d) => {
-                if d.stamps.is_empty() && !d.fields_changed() {
-                    let m = if self.pages_view {
-                        "No page changes yet: R turns, Delete removes, Shift+arrows move"
-                    } else {
-                        "Nothing added yet: S puts your signature, T text, D the date"
-                    };
-                    self.flash(m, false);
-                    return false;
-                }
-                let suffix = if d.stamps.is_empty() {
-                    "filled"
-                } else {
-                    "signed"
-                };
-                let to = pdf::copy_path(&d.path, suffix);
-                let fields = d.fields.clone().unwrap_or_default();
-                match pdf::write_stamps(&d.path, &to, &d.info.pages, &d.stamps, &fields) {
-                    Ok(()) => {
-                        let name = name_of(&to);
-                        d.discard();
-                        self.after_save(to);
-                        self.load_current();
-                        self.flash(
-                            &format!("Saved as {name}; the original is unchanged"),
-                            false,
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        self.flash(&format!("Not saved: {e}"), true);
-                        false
-                    }
-                }
-            }
+            Doc::Pdf(_) => self.save_pdf(),
             _ => false,
         }
     }
@@ -1194,6 +1622,7 @@ impl App {
         let next = match (a, sym) {
             (_, keys::ESCAPE) => {
                 self.adjust = None;
+                self.wm_layer = None;
                 return;
             }
             (_, keys::RETURN | keys::KP_ENTER) => {
@@ -1213,7 +1642,24 @@ impl App {
                         self.fit = true;
                         self.refit();
                     }
+                    Adjust::Colour { sat: 0, warm: 0 } | Adjust::Detail { amount: 0 } => {}
+                    Adjust::Colour { sat, warm } => {
+                        self.edit(|i| Some(picture::colour(i, sat, warm)))
+                    }
+                    Adjust::Detail { amount } => self.edit(|i| Some(picture::detail(i, amount))),
+                    Adjust::Watermark {
+                        place,
+                        size,
+                        opacity,
+                    } => self.apply_watermark(place, size, opacity),
+                    Adjust::Border { width, colour } => {
+                        let rgb = FRAMES[colour % FRAMES.len()].0;
+                        self.edit(|i| Some(picture::border(i, width, rgb)));
+                        self.fit = true;
+                        self.refit();
+                    }
                 }
+                self.wm_layer = None;
                 return;
             }
             (Adjust::Light { .. }, keys::BACKSPACE | 0x30) => Adjust::Light {
@@ -1244,6 +1690,64 @@ impl App {
                 let d = if sym == keys::RIGHT { d } else { -d };
                 Adjust::Straighten {
                     deg: ((deg + d) * 10.0).round() / 10.0,
+                }
+                .clamp()
+            }
+            (Adjust::Colour { .. }, keys::BACKSPACE | 0x30) => Adjust::Colour { sat: 0, warm: 0 },
+            (Adjust::Colour { sat, warm }, keys::UP | keys::DOWN | keys::LEFT | keys::RIGHT) => {
+                let (ds, dw) = match sym {
+                    keys::UP => (step, 0),
+                    keys::DOWN => (-step, 0),
+                    keys::RIGHT => (0, step),
+                    _ => (0, -step),
+                };
+                Adjust::Colour {
+                    sat: sat + ds,
+                    warm: warm + dw,
+                }
+                .clamp()
+            }
+            (Adjust::Detail { .. }, keys::BACKSPACE | 0x30) => Adjust::Detail { amount: 0 },
+            (Adjust::Detail { amount }, keys::LEFT | keys::RIGHT) => Adjust::Detail {
+                amount: amount + if sym == keys::RIGHT { step } else { -step },
+            }
+            .clamp(),
+            (
+                Adjust::Watermark {
+                    place,
+                    size,
+                    opacity,
+                },
+                keys::LEFT | keys::RIGHT | keys::UP | keys::DOWN | keys::PRIOR | keys::NEXT,
+            ) => {
+                let (dp, ds, dop): (i32, i32, i32) = match sym {
+                    keys::RIGHT => (1, 0, 0),
+                    keys::LEFT => (4, 0, 0),
+                    keys::UP => (0, step, 0),
+                    keys::DOWN => (0, -step, 0),
+                    keys::PRIOR => (0, 0, 10),
+                    _ => (0, 0, -10),
+                };
+                Adjust::Watermark {
+                    place: ((place as i32 + dp) % 5) as u8,
+                    size: (size as i32 + ds).max(1) as u32,
+                    opacity: (opacity as i32 + dop).max(1) as u32,
+                }
+                .clamp()
+            }
+            (
+                Adjust::Border { width, colour },
+                keys::LEFT | keys::RIGHT | keys::UP | keys::DOWN,
+            ) => {
+                let (dw, dc): (i32, usize) = match sym {
+                    keys::UP => (1, 0),
+                    keys::DOWN => (-1, 0),
+                    keys::RIGHT => (0, 1),
+                    _ => (0, FRAMES.len() - 1),
+                };
+                Adjust::Border {
+                    width: (width as i32 + dw).max(1) as u32,
+                    colour: colour + dc,
                 }
                 .clamp()
             }
@@ -1621,11 +2125,20 @@ impl App {
             for &i in &wanted {
                 if d.pages.get(&i).is_none_or(|r| r.dpi != dpi) {
                     self.jobs.ask(Job::Page {
-                        path: d.path.clone(),
+                        path: d.src.clone(),
                         page: i,
                         dpi,
+                        gen: d.gen,
                     });
                 }
+            }
+            // Links, the outline and the annotations, once a page is up.
+            if !d.model_asked && !d.pages.is_empty() {
+                d.model_asked = true;
+                self.jobs.ask(Job::Model {
+                    path: d.src.clone(),
+                    gen: d.gen,
+                });
             }
             if d.pages.len() > 16 {
                 d.pages.retain(|k, _| wanted.contains(k));
@@ -1686,6 +2199,33 @@ impl App {
     /// merge, or what to open.
     fn dropped(&mut self, paths: Vec<PathBuf>) {
         if let Some(p) = paths.first() {
+            let wm = matches!(self.adjust, Some(Adjust::Watermark { .. }))
+                || self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|q| matches!(q.ask, Ask::Watermark));
+            if wm && picture::is_picture(p) && matches!(self.doc, Doc::Pic(_)) {
+                match picture::load(p) {
+                    Ok(logo) => {
+                        self.prompt = None;
+                        self.wm_logo = Some(logo.image);
+                        self.wm_layer = None;
+                        let a = match self.adjust {
+                            Some(a @ Adjust::Watermark { .. }) => a,
+                            _ => Adjust::Watermark {
+                                place: 0,
+                                size: 20,
+                                opacity: 85,
+                            },
+                        };
+                        self.start_adjust(a);
+                        self.flash(&a.label(), false);
+                    }
+                    Err(e) => self.flash(&format!("Not a logo: {e}"), true),
+                }
+                self.dirty = true;
+                return;
+            }
             if self.pad.is_some() && picture::is_picture(p) {
                 let p = p.clone();
                 self.signature_from(&p);
@@ -1784,6 +2324,13 @@ impl App {
             self.adjust_key(sym, shift);
             return;
         }
+        if self.panel.is_some() && self.panel_key(sym, ctrl, shift) {
+            return;
+        }
+        if self.gallery && ctrl && sym == 0x61 {
+            self.mark_all();
+            return;
+        }
         if self.find_key(sym, shift) {
             return;
         }
@@ -1830,6 +2377,44 @@ impl App {
     fn act(&mut self, act: Act, sym: u32, is_pic: bool, is_pdf: bool) -> bool {
         match act {
             Act::Find if is_pdf => self.open_find(),
+            Act::Highlight if is_pdf => self.markup_key(Tool::Highlight),
+            Act::Underline if is_pdf => self.markup_key(Tool::Underline),
+            Act::Strike if is_pdf => self.markup_key(Tool::Strike),
+            Act::Note if is_pdf => self.set_pdf_tool(Tool::Note),
+            Act::DrawInk if is_pdf => self.set_pdf_tool(Tool::Draw),
+            Act::Redact if is_pdf => self.redact_key(),
+            Act::Annots if is_pdf => self.toggle_annots(),
+            Act::Outline if is_pdf => self.toggle_outline(),
+            Act::Spread if is_pdf => self.toggle_spread(),
+            Act::Tools if is_pdf => self.open_tools(),
+            Act::Print => self.open_print(),
+            Act::Recent => self.open_recent(),
+            Act::Enhance if is_pic => {
+                self.edit(|i| Some(picture::enhance(i)));
+                self.flash("Enhanced: light, contrast and colour; Ctrl+Z undoes", false);
+            }
+            Act::Colour if is_pic => self.start_adjust(Adjust::Colour { sat: 0, warm: 0 }),
+            Act::Detail if is_pic => self.start_adjust(Adjust::Detail { amount: 0 }),
+            Act::Frame if is_pic => self.start_adjust(Adjust::Border {
+                width: 3,
+                colour: 0,
+            }),
+            Act::Watermark if is_pic => {
+                let last = crate::state::load_watermark();
+                self.ask_with(
+                    Ask::Watermark,
+                    "Watermark text (or drop a logo picture on the window):",
+                    last,
+                );
+            }
+            Act::Picker if is_pic => {
+                self.set_tool(Tool::Pick);
+                let (x, y) = self.mouse;
+                self.pick_at(x, y);
+            }
+            Act::Mark => self.toggle_mark(self.index),
+            Act::MarkAll => self.mark_all(),
+            Act::Batch => self.open_batch(None),
             Act::SavePrivate if is_pic => self.save_private(),
             Act::Light if is_pic => self.start_adjust(Adjust::Light {
                 brightness: 0,
@@ -1851,6 +2436,10 @@ impl App {
             Act::Form if is_pdf => self.toggle_form(),
             Act::Wallpaper if is_pic => self.set_wallpaper(),
             Act::Pages if is_pdf => self.toggle_pages(),
+            Act::Overwrite if is_pic && self.doc.path().is_some_and(picture::read_only) => self.flash(
+                "This format is only read here: Ctrl+S saves an edited copy as JPEG",
+                false,
+            ),
             Act::Overwrite if is_pic => self.ask(
                 Ask::Overwrite,
                 "Replace the original? Camera details (EXIF) are not kept. Y replaces, Esc keeps it",
@@ -1864,7 +2453,10 @@ impl App {
             Act::Resize if is_pic => self.ask(Ask::Resize, "New size (50%, 1920x1080 or a width):"),
             Act::Quit => self.want_quit(),
             Act::Close => {
-                if self.placing.take().is_some()
+                if let Some(t) = &self.task {
+                    t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.flash("Stopping after this file…", false);
+                } else if self.placing.take().is_some()
                     || self.crop.take().is_some()
                     || self.text_sel.take().is_some()
                     || self.find.take().is_some()
@@ -1915,7 +2507,15 @@ impl App {
             Act::Sort => self.resort(),
             Act::Delete => {
                 let removed = if let Doc::Pdf(d) = &mut self.doc {
-                    d.sel.take().map(|i| d.stamps.remove(i)).is_some()
+                    d.sel
+                        .take()
+                        .map(|i| {
+                            d.stamps.remove(i);
+                            if let Some(k) = d.acts.iter().rposition(|a| *a == PdfAct::Stamp) {
+                                d.acts.remove(k);
+                            }
+                        })
+                        .is_some()
                 } else {
                     false
                 };
@@ -1955,6 +2555,11 @@ impl App {
             Act::Box if is_pic => self.set_tool(Tool::Box),
             Act::TextTool if is_pic => self.set_tool(Tool::Text),
             Act::Blur if is_pic => self.set_tool(Tool::Blur),
+            Act::Ink if is_pdf && self.tool.annotates() => {
+                self.mark_ink = (self.mark_ink + 1) % MARKS.len();
+                let m = format!("Colour: {}", MARKS[self.mark_ink].1);
+                self.flash(&m, false);
+            }
             Act::Ink => {
                 self.ink = (self.ink + 1) % INKS.len();
                 let m = format!("Ink: {}", INKS[self.ink].1);
@@ -2022,7 +2627,11 @@ impl App {
         let Doc::Pdf(doc) = &self.doc else { return };
         let n = doc.info.pages.len() as i64;
         let cur = self.current_page(doc) as i64;
-        let next = cur + d;
+        // The next page on another row (two side by side share a row).
+        let mut next = cur + d;
+        while next >= 0 && next < n && doc.tops[next as usize] == doc.tops[cur as usize] {
+            next += d;
+        }
         if next < 0 || next >= n {
             // Past the ends, the arrows go on to the next file.
             if arrow {
@@ -2043,7 +2652,10 @@ impl App {
         let Some(mut p) = self.prompt.take() else {
             return;
         };
-        let yes_no = matches!(p.ask, Ask::Overwrite | Ask::Trash);
+        let yes_no = matches!(
+            p.ask,
+            Ask::Overwrite | Ask::Trash | Ask::Redact | Ask::BatchReplace
+        );
         if let Ask::Unsaved(after) = p.ask {
             match sym {
                 0x73 | 0x53 => {
@@ -2068,6 +2680,12 @@ impl App {
                 match p.ask {
                     Ask::Overwrite => self.overwrite(),
                     Ask::Trash => self.trash_current(),
+                    Ask::Redact => self.start_redaction(),
+                    Ask::BatchReplace => {
+                        if let Some(crate::panels::Panel::Batch(bp)) = self.panel.clone() {
+                            self.start_batch(bp);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2144,6 +2762,45 @@ impl App {
             Ask::SaveAs => self.save_as(&text),
             Ask::Merge if !text.is_empty() => self.merge(Path::new(&text)),
             Ask::Extract if !text.is_empty() => self.extract(&text),
+            Ask::Password { .. } => {
+                if let Some(path) = self.current().cloned() {
+                    self.open_pdf(path, Some(p.text.clone()));
+                    self.refit();
+                }
+            }
+            Ask::Lock if !p.text.is_empty() => {
+                self.ask(Ask::LockAgain(p.text.clone()), "The same password again:")
+            }
+            Ask::LockAgain(first) => {
+                if first == p.text {
+                    self.start_lock(first);
+                } else {
+                    self.flash("The passwords differ; nothing locked", true);
+                }
+            }
+            Ask::Note { page, u, v } if !text.is_empty() => {
+                self.add_note(page, u, v, p.text.clone())
+            }
+            Ask::Comment(id) => self.comment_submit(id, p.text.trim_end()),
+            Ask::Watermark if !text.is_empty() => {
+                self.wm_text = text;
+                self.wm_logo = None;
+                self.wm_layer = None;
+                self.start_adjust(Adjust::Watermark {
+                    place: 0,
+                    size: 30,
+                    opacity: 70,
+                });
+            }
+            Ask::BatchValue(row) => {
+                if let Some(crate::panels::Panel::Batch(bp)) = &mut self.panel {
+                    match row {
+                        0 if !text.is_empty() => bp.custom = text,
+                        2 => bp.rename = (!text.is_empty()).then_some(text),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2180,6 +2837,14 @@ impl App {
             }
             keys::ESCAPE | 0x67 => {
                 self.gallery = false;
+                return true;
+            }
+            0x6d => {
+                self.toggle_mark(self.index);
+                return true;
+            }
+            0x62 => {
+                self.open_batch(None);
                 return true;
             }
             _ => return false,
@@ -2243,6 +2908,9 @@ impl App {
         match e.detail {
             4 | 5 => {
                 let up = e.detail == 4;
+                if self.panel_scroll(up) {
+                    return;
+                }
                 if self.pages_view {
                     self.strip_scroll = (self.strip_scroll + if up { -80 } else { 80 }).max(0);
                 } else if self.gallery {
@@ -2273,6 +2941,9 @@ impl App {
             1 => {}
             _ => return,
         }
+        if self.panel_click(x, y) {
+            return;
+        }
         if self.pad.is_some() {
             let r = self.pad_rect();
             if r.contains(x, y) {
@@ -2285,7 +2956,9 @@ impl App {
         }
         if self.gallery {
             if let Some(i) = self.gallery_hit(x, y) {
-                if i == self.index {
+                if ctrl {
+                    self.toggle_mark(i);
+                } else if i == self.index {
                     self.gallery = false;
                     self.refit();
                 } else {
@@ -2304,9 +2977,18 @@ impl App {
         if let Some(pl) = self.placing.take() {
             if let Doc::Pdf(d) = &mut self.doc {
                 d.stamps.push(pl.stamp);
+                d.acts.push(PdfAct::Stamp);
                 d.sel = Some(d.stamps.len() - 1);
                 self.flash("Drag to move, the corner to resize, Delete removes; Ctrl+S saves a signed copy", false);
             }
+            return;
+        }
+        if matches!(self.doc, Doc::Pdf(_)) && self.tool != Tool::None && self.pdf_press(x, y) {
+            return;
+        }
+        if self.tool == Tool::Pick && matches!(self.doc, Doc::Pic(_)) {
+            self.pick_at(x, y);
+            self.pick_copy();
             return;
         }
         match &self.doc {
@@ -2373,9 +3055,20 @@ impl App {
             self.follow(x, y);
             return;
         }
+        if matches!(self.drag, Drag::PdfLine { .. } | Drag::PdfRect { .. }) {
+            self.pdf_motion(x, y);
+            return;
+        }
+        if matches!(self.drag, Drag::None) {
+            if self.tool == Tool::Pick && matches!(self.doc, Doc::Pic(_)) {
+                self.pick_at(x, y);
+            } else if matches!(self.doc, Doc::Pdf(_)) && !self.gallery && !self.pages_view {
+                self.hover_at(x, y);
+            }
+        }
         let zoom = self.zoom;
         match &mut self.drag {
-            Drag::None => return,
+            Drag::None | Drag::PdfLine { .. } | Drag::PdfRect { .. } => return,
             Drag::Select => {
                 self.select_to(x, y);
                 return;
@@ -2483,8 +3176,26 @@ impl App {
     }
 
     fn release(&mut self, _x: i32, _y: i32) {
+        if self.pdf_release() {
+            return;
+        }
         if matches!(self.drag, Drag::Select) {
             self.drag = Drag::None;
+            if self.tool.markup().is_some() {
+                let t = self.tool;
+                if self.text_sel.is_some() && !self.apply_markup(t) {
+                    let words = self.pdf().is_some_and(|d| d.words.is_some());
+                    if words {
+                        self.text_sel = None;
+                        self.flash("No text there (a scan? M then O reads it)", false);
+                    } else {
+                        self.pending_markup = true;
+                    }
+                } else {
+                    self.text_sel = None;
+                }
+                return;
+            }
             self.end_select();
             return;
         }
@@ -2632,6 +3343,7 @@ impl nirukit::shell::App for App {
         while let Ok(done) = self.jobs.rx.try_recv() {
             self.job_done(done);
         }
+        self.task_tick();
         self.advance();
         self.redraw()
     }
@@ -2691,11 +3403,19 @@ impl nirukit::shell::App for App {
 
 /// Open the window (two thirds of the screen wide, three quarters high)
 /// and run until the app quits.
-pub fn run(paths: Vec<PathBuf>, started: Instant) -> Result<(), String> {
+pub fn run(paths: Vec<PathBuf>, batch: bool, started: Instant) -> Result<(), String> {
     let (c, screen) = x11rb::connect(None).map_err(|e| format!("no X display: {e}"))?;
     let (sw, sh) = nirukit::x::screen_of(&c, screen);
     let (w, h) = ((sw * 2 / 3).max(640).min(sw), (sh * 3 / 4).max(480).min(sh));
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| p.is_file() && picture::is_picture(p))
+        .cloned()
+        .collect();
     let mut app = App::new(paths)?;
+    if batch {
+        app.open_batch((files.len() > 1).then_some(files));
+    }
     let opts = nirukit::shell::Opts {
         title: "NIRUEDITVIEW",
         class: "nirueditview\0NIRUEDITVIEW",
@@ -2708,5 +3428,7 @@ pub fn run(paths: Vec<PathBuf>, started: Instant) -> Result<(), String> {
         claim: None,
         conn: Some((c, screen)),
     };
-    nirukit::shell::run(&mut app, opts, started).map_err(|e| e.to_string())
+    let r = nirukit::shell::run(&mut app, opts, started).map_err(|e| e.to_string());
+    app.remember_here();
+    r
 }

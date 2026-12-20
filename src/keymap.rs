@@ -64,6 +64,27 @@ pub enum Act {
     Cross,
     Form,
     Pages,
+    Highlight,
+    Underline,
+    Strike,
+    Note,
+    DrawInk,
+    Redact,
+    Annots,
+    Outline,
+    Spread,
+    Tools,
+    Print,
+    Recent,
+    Colour,
+    Enhance,
+    Detail,
+    Watermark,
+    Frame,
+    Picker,
+    Mark,
+    MarkAll,
+    Batch,
 }
 
 /// The keys for a picture (also the empty window) or a PDF.
@@ -162,16 +183,50 @@ pub fn keymap(pdf: bool) -> Keymap<Act> {
                 Act::Pages,
                 "Pages: R turn, Delete, Shift+arrows move, M add a PDF, E save apart",
             )
-            .bind("k", Act::Ink, "Ink colour")
+            .bind(
+                "k",
+                Act::Ink,
+                "Ink colour (with H, U, N, Shift+D: their colour)",
+            )
             .bind("Comma", Act::Thinner, "Thinner line")
             .bind(".", Act::Thicker, "Thicker line")
+            .section("Notes and marks")
+            .bind(
+                "h",
+                Act::Highlight,
+                "Highlight: drag over text (or the text chosen)",
+            )
+            .bind("u", Act::Underline, "Underline text")
+            .bind("Shift+X", Act::Strike, "Strike out text")
+            .bind("n", Act::Note, "Sticky note: click where it goes")
+            .bind("Shift+D", Act::DrawInk, "Draw freehand on the page")
+            .bind(
+                "a",
+                Act::Annots,
+                "Notes and marks: Enter shows, E changes, Delete removes",
+            )
+            .bind(
+                "r",
+                Act::Redact,
+                "Redact: drag a box (or the text chosen); removed for real when saved",
+            )
+            .section("Read")
+            .bind("b", Act::Outline, "Outline (bookmarks)")
+            .bind("2", Act::Spread, "Two pages side by side")
+            .bind("Ctrl+O", Act::Recent, "Recent files")
+            .bind(
+                "m",
+                Act::Tools,
+                "Tools: searchable (OCR), smaller, lock, pages as pictures",
+            )
+            .bind("Ctrl+P", Act::Print, "Print")
             .section("Save")
             .bind("Ctrl+Z", Act::Undo, "Undo")
             .bind("Ctrl+Y, Ctrl+Shift+Z", Act::Redo, "Redo")
             .bind(
                 "Ctrl+S, ~Ctrl+Shift+S",
                 Act::SaveCopy,
-                "Save a signed copy (name-signed.pdf)",
+                "Save a copy (signed, filled, annotated or redacted)",
             )
     } else {
         m.bind("Shift+W", Act::Wallpaper, "Make the picture the wallpaper")
@@ -200,6 +255,38 @@ pub fn keymap(pdf: bool) -> Keymap<Act> {
                 Act::Straighten,
                 "Straighten: Left Right turn, Enter cuts",
             )
+            .bind(
+                "Shift+A",
+                Act::Enhance,
+                "Auto-enhance (light, contrast, colour)",
+            )
+            .bind(
+                "Shift+L",
+                Act::Colour,
+                "Colour: saturation (Up Down), warmth (Left Right)",
+            )
+            .bind("d", Act::Detail, "Detail: Left blurs, Right sharpens")
+            .bind("w", Act::Watermark, "Watermark: text, or drop a logo")
+            .bind("Shift+F", Act::Frame, "Frame around the picture")
+            .bind(
+                "Shift+C",
+                Act::Picker,
+                "Colour picker: a click copies #rrggbb",
+            )
+            .section("Many pictures")
+            .bind(
+                "m",
+                Act::Mark,
+                "Mark for a batch (also Ctrl+click in the gallery)",
+            )
+            .bind("Ctrl+A", Act::MarkAll, "Mark all")
+            .bind(
+                "Ctrl+B",
+                Act::Batch,
+                "Batch: resize, convert, rename, strip location, a PDF",
+            )
+            .bind("Ctrl+O", Act::Recent, "Recent files")
+            .bind("Ctrl+P", Act::Print, "Print")
             .section("Save")
             .bind("Ctrl+Z", Act::Undo, "Undo")
             .bind("Ctrl+Y, Ctrl+Shift+Z", Act::Redo, "Redo")
@@ -230,12 +317,15 @@ pub fn mouse_help(pdf: bool) -> &'static [(&'static str, &'static str)] {
             ("Drag", "move around; a click at the edge turns the page"),
             ("Drag, corner", "move, resize a stamp"),
             ("Shift+drag", "choose text; Ctrl+C copies it"),
+            ("Click a link", "follow it (web links open in the browser)"),
+            ("Click a note", "change its text"),
             ("Double click", "full screen"),
         ]
     } else {
         &[
             ("Wheel", "zoom"),
             ("Drag", "move around"),
+            ("Ctrl+click", "mark in the gallery"),
             ("Double click", "full screen"),
         ]
     }
@@ -343,6 +433,20 @@ mod tests {
         assert_eq!(lookup(&pic, &k(0x2c, false, false)), Some(Act::Thinner));
         // Letters with Ctrl that mean nothing stay nothing.
         assert_eq!(lookup(&pic, &k(0x67, true, false)), None);
+        // The new tools.
+        assert_eq!(lookup(&pdf, &k(0x68, false, false)), Some(Act::Highlight));
+        assert_eq!(lookup(&pic, &k(0x68, false, false)), Some(Act::Mirror));
+        assert_eq!(lookup(&pdf, &k(0x58, false, true)), Some(Act::Strike));
+        assert_eq!(lookup(&pdf, &k(0x78, false, false)), Some(Act::Cross));
+        assert_eq!(lookup(&pdf, &k(0x44, false, true)), Some(Act::DrawInk));
+        assert_eq!(lookup(&pdf, &k(0x32, false, false)), Some(Act::Spread));
+        assert_eq!(lookup(&pdf, &k(0x70, true, false)), Some(Act::Print));
+        assert_eq!(lookup(&pic, &k(0x6f, true, false)), Some(Act::Recent));
+        assert_eq!(lookup(&pic, &k(0x41, false, true)), Some(Act::Enhance));
+        assert_eq!(lookup(&pic, &k(0x61, false, false)), Some(Act::Arrow));
+        assert_eq!(lookup(&pic, &k(0x46, false, true)), Some(Act::Frame));
+        assert_eq!(lookup(&pic, &k(0x66, false, false)), Some(Act::Fullscreen));
+        assert_eq!(lookup(&pic, &k(0x61, true, false)), Some(Act::MarkAll));
     }
 
     #[test]

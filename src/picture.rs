@@ -13,7 +13,17 @@ pub const PICTURE_EXT: &[&str] = &[
 ];
 
 pub fn is_picture(p: &Path) -> bool {
-    ext(p).is_some_and(|e| PICTURE_EXT.contains(&e.as_str()))
+    ext(p).is_some_and(|e| {
+        PICTURE_EXT.contains(&e.as_str())
+            || crate::formats::is_heif(&e)
+            || crate::formats::is_raw(&e)
+    })
+}
+
+/// A picture this app cannot write back in its own format (HEIC, AVIF,
+/// camera RAW): edits and copies are saved as JPEG.
+pub fn read_only(p: &Path) -> bool {
+    ext(p).is_some_and(|e| crate::formats::is_heif(&e) || crate::formats::is_raw(&e))
 }
 
 pub fn is_pdf(p: &Path) -> bool {
@@ -32,6 +42,9 @@ pub struct Facts {
     pub camera: Option<String>,
     pub exposure: Option<String>,
     pub place: Option<String>,
+    /// How the picture was read when that is worth saying (a RAW file's
+    /// preview or LibRaw, HEIC through libheif).
+    pub decoded: Option<String>,
 }
 
 pub struct Picture {
@@ -78,7 +91,37 @@ fn exif_facts(raw: &[u8]) -> Facts {
     f
 }
 
+/// EXIF details read from any container kamadak-exif knows (TIFF-based
+/// RAW, HEIF, JPEG, PNG, WebP).
+fn container_facts(path: &Path) -> Facts {
+    let Ok(f) = std::fs::File::open(path) else {
+        return Facts::default();
+    };
+    let mut r = std::io::BufReader::new(f);
+    match exif::Reader::new().read_from_container(&mut r) {
+        Ok(e) => exif_facts(e.buf()),
+        Err(_) => Facts::default(),
+    }
+}
+
 pub fn load(path: &Path) -> Result<Picture, String> {
+    let e = ext(path).unwrap_or_default();
+    if crate::formats::is_heif(&e) || crate::formats::is_raw(&e) {
+        let (image, how) = if crate::formats::is_heif(&e) {
+            (crate::formats::load_heif(path)?, "libheif")
+        } else {
+            let r = crate::formats::load_raw(path)?;
+            (r.image, r.how)
+        };
+        let mut facts = container_facts(path);
+        facts.decoded = Some(how.to_string());
+        return Ok(Picture {
+            image,
+            frames: Vec::new(),
+            first_delay: 0,
+            facts,
+        });
+    }
     let reader = ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -128,6 +171,10 @@ pub fn load(path: &Path) -> Result<Picture, String> {
 /// A quick small version for the gallery: decoded at a reduced size when
 /// the format allows (JPEG scales while decoding), then fitted in `max`.
 pub fn thumbnail(path: &Path, max: u32) -> Result<RgbaImage, String> {
+    if read_only(path) {
+        let img = DynamicImage::ImageRgba8(load(path)?.image);
+        return Ok(img.thumbnail(max, max).into_rgba8());
+    }
     let reader = ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -389,10 +436,289 @@ pub fn straighten(img: &RgbaImage, deg: f64) -> RgbaImage {
     out
 }
 
+// ------------------------------------------------------------ colour and detail
+
+/// Saturation and warmth (-100..=100 each) of one pixel.
+#[inline]
+pub fn colour_px(r: u8, g: u8, b: u8, sat: i32, warm: i32) -> [u8; 3] {
+    let w = warm.clamp(-100, 100) as f32 / 100.0;
+    let (rg, gg, bg) = (1.0 + 0.22 * w, 1.0 + 0.04 * w, 1.0 - 0.22 * w);
+    let (r, g, b) = (r as f32 * rg, g as f32 * gg, b as f32 * bg);
+    let s = 1.0 + sat.clamp(-100, 100) as f32 / 100.0;
+    let l = 0.299 * r + 0.587 * g + 0.114 * b;
+    let f = |c: f32| (l + (c - l) * s).round().clamp(0.0, 255.0) as u8;
+    [f(r), f(g), f(b)]
+}
+
+pub fn colour(img: &RgbaImage, sat: i32, warm: i32) -> RgbaImage {
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let [r, g, b] = colour_px(p.0[0], p.0[1], p.0[2], sat, warm);
+        p.0[0] = r;
+        p.0[1] = g;
+        p.0[2] = b;
+    }
+    out
+}
+
+/// Pixels 0xAARRGGBB with saturation and warmth changed (the preview).
+pub fn colour_argb(buf: &mut [u32], sat: i32, warm: i32) {
+    for p in buf.iter_mut() {
+        let [r, g, b] = colour_px((*p >> 16) as u8, (*p >> 8) as u8, *p as u8, sat, warm);
+        *p = (*p & 0xff00_0000) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+    }
+}
+
+/// Auto-enhance as three tables (red, green, blue): each channel stretched
+/// between its darkest and brightest 0.4 % (most of a colour cast goes),
+/// the middle tones brought towards a balanced brightness, and a little
+/// more colour.
+pub fn enhance_tables(img: &RgbaImage) -> [[u8; 256]; 3] {
+    let mut hist = [[0u32; 256]; 3];
+    let step = ((img.width() as usize * img.height() as usize) / 400_000).max(1);
+    let mut n = 0u32;
+    for (k, p) in img.pixels().enumerate() {
+        if k % step != 0 || p.0[3] < 8 {
+            continue;
+        }
+        for c in 0..3 {
+            hist[c][p.0[c] as usize] += 1;
+        }
+        n += 1;
+    }
+    let mut tables = [[0u8; 256]; 3];
+    if n == 0 {
+        for t in tables.iter_mut() {
+            for (v, o) in t.iter_mut().enumerate() {
+                *o = v as u8;
+            }
+        }
+        return tables;
+    }
+    let cut = (n as f64 * 0.004) as u32;
+    let edge = |h: &[u32; 256]| -> (f64, f64) {
+        let (mut lo, mut hi, mut acc) = (0usize, 255usize, 0u32);
+        for (v, c) in h.iter().enumerate() {
+            acc += c;
+            if acc > cut {
+                lo = v;
+                break;
+            }
+        }
+        acc = 0;
+        for (v, c) in h.iter().enumerate().rev() {
+            acc += c;
+            if acc > cut {
+                hi = v;
+                break;
+            }
+        }
+        (lo as f64, hi.max(lo + 1) as f64)
+    };
+    let e: Vec<(f64, f64)> = hist.iter().map(edge).collect();
+    let lo_all = e.iter().map(|x| x.0).fold(255.0, f64::min);
+    let hi_all = e.iter().map(|x| x.1).fold(0.0, f64::max);
+    // Only part of the way to each channel's own range: a sunset stays warm.
+    let lim: Vec<(f64, f64)> = e
+        .iter()
+        .map(|&(lo, hi)| (lo * 0.6 + lo_all * 0.4, hi * 0.6 + hi_all * 0.4))
+        .collect();
+    let stretch =
+        |c: usize, v: f64| ((v - lim[c].0) / (lim[c].1 - lim[c].0).max(1.0)).clamp(0.0, 1.0);
+    // The mean brightness after the stretch sets the middle tones.
+    let mut sum = 0.0;
+    for c in 0..3 {
+        let w = [0.299, 0.587, 0.114][c];
+        let mut s = 0.0;
+        for (v, cnt) in hist[c].iter().enumerate() {
+            s += stretch(c, v as f64) * *cnt as f64;
+        }
+        sum += w * s / n as f64;
+    }
+    let gamma = if sum > 0.01 && sum < 0.99 {
+        ((0.46f64).ln() / sum.ln()).clamp(0.75, 1.35)
+    } else {
+        1.0
+    };
+    for (c, t) in tables.iter_mut().enumerate() {
+        for (v, o) in t.iter_mut().enumerate() {
+            *o = (stretch(c, v as f64).powf(gamma) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+    tables
+}
+
+pub fn enhance(img: &RgbaImage) -> RgbaImage {
+    let t = enhance_tables(img);
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let (r, g, b) = (
+            t[0][p.0[0] as usize],
+            t[1][p.0[1] as usize],
+            t[2][p.0[2] as usize],
+        );
+        let [r, g, b] = colour_px(r, g, b, 12, 0);
+        p.0[0] = r;
+        p.0[1] = g;
+        p.0[2] = b;
+    }
+    out
+}
+
+/// A box blur of radius `r` along rows, on one channel of ARGB pixels.
+fn blur_line(src: &[u32], dst: &mut [u32], n: usize, stride: usize, r: usize) {
+    if n == 0 {
+        return;
+    }
+    let get = |i: isize| -> u32 { src[(i.clamp(0, n as isize - 1) as usize) * stride] };
+    let div = (2 * r + 1) as u32;
+    let mut acc = [0u32; 4];
+    for i in -(r as isize)..=(r as isize) {
+        let p = get(i);
+        for (c, a) in acc.iter_mut().enumerate() {
+            *a += (p >> (24 - 8 * c)) & 0xff;
+        }
+    }
+    for i in 0..n {
+        dst[i * stride] = ((acc[0] / div) << 24)
+            | ((acc[1] / div) << 16)
+            | ((acc[2] / div) << 8)
+            | (acc[3] / div);
+        let (out, inn) = (
+            get(i as isize - r as isize),
+            get(i as isize + r as isize + 1),
+        );
+        for (c, a) in acc.iter_mut().enumerate() {
+            let sh = 24 - 8 * c;
+            *a = *a + ((inn >> sh) & 0xff) - ((out >> sh) & 0xff);
+        }
+    }
+}
+
+/// A soft blur (three box blurs, close to a Gaussian of about `radius`)
+/// of ARGB pixels, `w` x `h`.
+pub fn blur_argb(px: &[u32], w: usize, h: usize, radius: f64) -> Vec<u32> {
+    let r = ((radius / 1.7).round() as usize).max(1);
+    let mut a = px.to_vec();
+    let mut b = vec![0u32; px.len()];
+    for _ in 0..3 {
+        for y in 0..h {
+            blur_line(&a[y * w..], &mut b[y * w..], w, 1, r);
+        }
+        for x in 0..w {
+            blur_line(&b[x..], &mut a[x..], h, w, r);
+        }
+    }
+    a
+}
+
+/// Detail: below 0 the picture is blurred (up to half a percent of its
+/// long side `side`), above 0 sharpened (unsharp mask). `scale` is screen
+/// pixels per picture pixel when `px` is a preview (1.0 for the picture).
+pub fn detail_argb(px: &[u32], w: usize, h: usize, amount: i32, side: f64, scale: f64) -> Vec<u32> {
+    if amount < 0 {
+        let radius = (-amount as f64 / 100.0) * side / 200.0 * scale;
+        if radius < 0.6 {
+            return px.to_vec();
+        }
+        return blur_argb(px, w, h, radius);
+    }
+    if amount == 0 {
+        return px.to_vec();
+    }
+    let k = amount as f64 / 100.0 * 1.6;
+    let soft = blur_argb(px, w, h, (side / 1500.0 * scale).clamp(0.8, 6.0));
+    px.iter()
+        .zip(&soft)
+        .map(|(&p, &s)| {
+            let mut out = p & 0xff00_0000;
+            for sh in [16, 8, 0] {
+                let (a, b) = (((p >> sh) & 0xff) as f64, ((s >> sh) & 0xff) as f64);
+                let v = (a + (a - b) * k).round().clamp(0.0, 255.0) as u32;
+                out |= v << sh;
+            }
+            out
+        })
+        .collect()
+}
+
+pub fn from_argb(px: &[u32], w: u32, h: u32) -> RgbaImage {
+    let mut raw = Vec::with_capacity(px.len() * 4);
+    for p in px {
+        raw.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]);
+    }
+    RgbaImage::from_raw(w, h, raw).unwrap_or_else(|| RgbaImage::new(w, h))
+}
+
+pub fn detail(img: &RgbaImage, amount: i32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let side = w.max(h) as f64;
+    let out = detail_argb(&argb(img), w as usize, h as usize, amount, side, 1.0);
+    from_argb(&out, w, h)
+}
+
+/// A frame around the picture, `percent` of its long side wide.
+pub fn border(img: &RgbaImage, percent: u32, rgb: [u8; 3]) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let b = ((w.max(h) as f64 * percent as f64 / 100.0).round() as u32).max(1);
+    let mut out = RgbaImage::from_pixel(w + 2 * b, h + 2 * b, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+    imageops::overlay(&mut out, img, b as i64, b as i64);
+    out
+}
+
+/// Lay `layer` over the picture at (x, y), `opacity` 0..=1 times its own
+/// transparency.
+pub fn overlay(img: &mut RgbaImage, layer: &RgbaImage, x: i64, y: i64, opacity: f32) {
+    let (iw, ih) = (img.width() as i64, img.height() as i64);
+    for (lx, ly, p) in layer.enumerate_pixels() {
+        let (px, py) = (x + lx as i64, y + ly as i64);
+        if px < 0 || py < 0 || px >= iw || py >= ih {
+            continue;
+        }
+        let a = p.0[3] as f32 / 255.0 * opacity;
+        if a <= 0.0 {
+            continue;
+        }
+        let d = img.get_pixel_mut(px as u32, py as u32);
+        for c in 0..3 {
+            d.0[c] = (d.0[c] as f32 * (1.0 - a) + p.0[c] as f32 * a).round() as u8;
+        }
+        d.0[3] = (d.0[3] as f32 + (255.0 - d.0[3] as f32) * a).round() as u8;
+    }
+}
+
+/// Where a watermark of `lw` x `lh` goes on a `w` x `h` picture: a corner
+/// (bottom right, bottom left, top left, top right) or the middle, with a
+/// margin of 3 % of the long side.
+pub fn watermark_at(pos: u8, w: u32, h: u32, lw: u32, lh: u32) -> (i64, i64) {
+    let m = (w.max(h) as f64 * 0.03).round() as i64;
+    let (w, h, lw, lh) = (w as i64, h as i64, lw as i64, lh as i64);
+    match pos % 5 {
+        0 => (w - lw - m, h - lh - m),
+        1 => (m, h - lh - m),
+        2 => (m, m),
+        3 => (w - lw - m, m),
+        _ => ((w - lw) / 2, (h - lh) / 2),
+    }
+}
+
+pub const WATERMARK_PLACES: [&str; 5] = [
+    "bottom right",
+    "bottom left",
+    "top left",
+    "top right",
+    "middle",
+];
+
 // ------------------------------------------------------------ saving
 
 /// `name-edited.ext`, then `-2`, never over an existing file.
 pub fn edited_path(original: &Path) -> PathBuf {
+    if read_only(original) {
+        return crate::pdf::copy_path(&original.with_extension("jpg"), "edited");
+    }
     crate::pdf::copy_path(original, "edited")
 }
 
@@ -811,6 +1137,56 @@ mod tests {
         );
         assert_eq!(img.get_pixel(10, 10).0, [255, 0, 0, 255]);
         assert_eq!(img.get_pixel(10, 2).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn colour_enhance_detail_frame_and_watermark() {
+        let grey = RgbaImage::from_pixel(40, 30, Rgba([120, 120, 120, 255]));
+        // Grey has no colour to saturate; warmth adds red and takes blue.
+        assert_eq!(colour(&grey, 80, 0).get_pixel(0, 0).0, [120, 120, 120, 255]);
+        let warm = colour(&grey, 0, 60).get_pixel(0, 0).0;
+        assert!(warm[0] > 120 && warm[2] < 120, "{warm:?}");
+        let red = RgbaImage::from_pixel(4, 4, Rgba([180, 90, 90, 255]));
+        let more = colour(&red, 50, 0).get_pixel(0, 0).0;
+        let less = colour(&red, -100, 0).get_pixel(0, 0).0;
+        assert!(more[0] - more[1] > 90, "{more:?}");
+        assert!(less[0].abs_diff(less[1]) <= 1, "{less:?}");
+        // A dull picture is stretched to use the whole range.
+        let mut dull = RgbaImage::new(64, 64);
+        for (x, _, p) in dull.enumerate_pixels_mut() {
+            let v = 90 + (x as u8);
+            *p = Rgba([v, v, v, 255]);
+        }
+        let e = enhance(&dull);
+        let (lo, hi) = e
+            .pixels()
+            .fold((255u8, 0u8), |(lo, hi), p| (lo.min(p.0[0]), hi.max(p.0[0])));
+        assert!(lo < 40 && hi > 215, "{lo} {hi}");
+        // Blur softens an edge, sharpening makes it steeper.
+        let mut edge = RgbaImage::from_pixel(400, 20, Rgba([40, 40, 40, 255]));
+        for x in 50..400 {
+            for y in 0..20 {
+                edge.put_pixel(x, y, Rgba([200, 200, 200, 255]));
+            }
+        }
+        let soft = detail(&edge, -100);
+        assert!(soft.get_pixel(49, 10).0[0] > 40 && soft.get_pixel(50, 10).0[0] < 200);
+        let sharp = detail(&edge, 100);
+        assert!(sharp.get_pixel(49, 10).0[0] < 40 && sharp.get_pixel(50, 10).0[0] > 200);
+        assert_eq!(detail(&edge, 0), edge);
+        // A frame of 10 % of the long side.
+        let f = border(&grey, 10, [255, 255, 255]);
+        assert_eq!(f.dimensions(), (48, 38));
+        assert_eq!(f.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(f.get_pixel(4, 4).0, [120, 120, 120, 255]);
+        // A watermark at half strength, in the bottom right corner.
+        let layer = RgbaImage::from_pixel(10, 5, Rgba([255, 255, 255, 255]));
+        let (x, y) = watermark_at(0, 40, 30, 10, 5);
+        assert_eq!((x, y), (29, 24));
+        let mut w = grey.clone();
+        overlay(&mut w, &layer, x, y, 0.5);
+        assert_eq!(w.get_pixel(30, 25).0, [188, 188, 188, 255]);
+        assert_eq!(w.get_pixel(0, 0).0, [120, 120, 120, 255]);
     }
 
     #[test]

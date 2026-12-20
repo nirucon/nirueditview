@@ -67,7 +67,7 @@ impl Page {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
     pub pages: Vec<Page>,
     pub encrypted: bool,
@@ -389,7 +389,7 @@ pub fn copy_path(original: &Path, suffix: &str) -> PathBuf {
     }
 }
 
-fn deflate(data: &[u8]) -> Vec<u8> {
+pub fn deflate(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     let _ = e.write_all(data);
@@ -399,7 +399,7 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 /// Add `name` -> `id` under `/Resources /category` of a page, in the new part
 /// of an incremental document (an inherited or shared dictionary is copied
 /// there first, so the original stays as it was).
-fn add_resource(
+pub fn add_resource(
     doc: &mut lopdf::IncrementalDocument,
     page: lopdf::ObjectId,
     category: &[u8],

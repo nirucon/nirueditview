@@ -282,4 +282,174 @@ pdftoppm -r 40 -singlefile "$D/apply-filled.pdf" "$SB/f1"
 cmp -s "$SB/f0.ppm" "$SB/f1.ppm" && fail "the filled form looks the same"
 echo "form filled in: text, check box, choice ok"
 stop
+# --- PDF: highlight, a note, ink undone; the annotations panel --------------
+cp "$SB/original.pdf" "$D/notes.pdf"
+start "$D/notes.pdf"
+sleep 1.5
+grab "$SB/notes.ppm"
+eval "$(python3 "$HERE/geometry.py" title "$SB/notes.ppm")"
+xdotool mousemove "$TX0" "$TY"; sleep 0.2
+xdotool keydown shift mousedown 1
+xdotool mousemove $(( (TX0 + TX1) / 2 )) "$TY"; sleep 0.1
+xdotool mousemove "$TX1" "$TY"; sleep 0.2
+xdotool mouseup 1 keyup shift; sleep 0.8
+key h; sleep 1
+key n
+xdotool mousemove "$TX1" $((TY + 160)); sleep 0.2; xdotool click 1; sleep 0.3
+type_text "Check this"; key Return; sleep 0.5
+key Escape
+key shift+d
+xdotool mousemove "$TX0" $((TY + 240)) mousedown 1
+for i in 1 2 3 4 5 6 7 8; do xdotool mousemove $((TX0 + i * 20)) $((TY + 240 + (i % 2) * 12)); sleep 0.02; done
+xdotool mouseup 1; sleep 0.5; shot annotated
+key ctrl+z; sleep 0.5
+key Escape
+key ctrl+s
+wait_for 8 test -f "$D/notes-annotated.pdf" || fail "no annotated copy"
+cmp -s "$D/notes.pdf" "$SB/original.pdf" || fail "the original PDF changed"
+python3 - "$SB/original.pdf" "$D/notes-annotated.pdf" <<'EOF' || fail "the annotations are not in the copy"
+import re, sys
+a = open(sys.argv[1], 'rb').read(); b = open(sys.argv[2], 'rb').read()
+assert b.startswith(a), "not an incremental update"
+assert re.search(rb"/Subtype\s*/Highlight", b), "no highlight"
+assert re.search(rb"/QuadPoints", b), "no quads"
+assert re.search(rb"/Subtype\s*/Text", b) and b"Check this" in b, "no note"
+# The ink was undone: it is in no revision of the copy.
+assert not re.search(rb"/Subtype\s*/Ink", b), "the undone ink is still there"
+EOF
+pdftoppm -r 40 -singlefile "$SB/original.pdf" "$SB/n0"
+pdftoppm -r 40 -singlefile "$D/notes-annotated.pdf" "$SB/n1"
+cmp -s "$SB/n0.ppm" "$SB/n1.ppm" && fail "the annotations are not drawn"
+sleep 1; key a; sleep 1; shot annots
+key Escape
+key m; sleep 0.3; shot tools; key Escape
+key 2; sleep 1.2; shot spread; key 2
+key b; sleep 0.5; shot outline; key Escape
+echo "highlight, note, ink undone, saved as notes-annotated.pdf ok"
+stop
+
+# --- PDF: true redaction -------------------------------------------------------
+start "$D/notes.pdf"
+sleep 1.5
+xdotool mousemove "$TX0" "$TY"; sleep 0.2
+xdotool keydown shift mousedown 1
+xdotool mousemove $(( (TX0 + TX1) / 2 )) "$TY"; sleep 0.1
+xdotool mousemove "$TX1" "$TY"; sleep 0.2
+xdotool mouseup 1 keyup shift; sleep 0.8
+key r; sleep 0.3; shot redact
+key ctrl+s; sleep 0.3; shot redact-ask
+key y
+wait_for 60 test -f "$D/notes-redacted.pdf" || fail "no redacted copy"
+sleep 0.5
+pdftotext "$D/notes-redacted.pdf" - | grep -q "Test form" && fail "the redacted text is still in the PDF"
+pdftotext "$D/notes-redacted.pdf" - | grep -q "Page two" || fail "the other page lost its text"
+cmp -s "$D/notes.pdf" "$SB/original.pdf" || fail "the original PDF changed"
+echo "redaction ok: the text is gone, page two keeps its text"
+stop
+
+# --- PDF: lock with a password, open it with the password ---------------------
+start "$D/notes.pdf"
+sleep 1
+key m; key l; type_text "s3cret"; key Return; type_text "s3cret"; key Return
+wait_for 15 test -f "$D/notes-locked.pdf" || fail "no locked copy"
+sleep 0.5
+pdftotext "$D/notes-locked.pdf" - >/dev/null 2>&1 && fail "the locked copy opens without a password"
+pdftotext -upw s3cret "$D/notes-locked.pdf" - | grep -q "Test form" || fail "the locked copy does not open with the password"
+stop
+start "$D/notes-locked.pdf"
+sleep 0.8; shot password
+type_text "wrong"; key Return; sleep 0.5
+type_text "s3cret"; key Return; sleep 1.5
+key ctrl+f; type_text "page two"; sleep 1.5
+grab "$SB/locked.ppm"
+python3 "$HERE/geometry.py" found "$SB/locked.ppm" || fail "the locked PDF did not open with its password"
+echo "lock and open with a password ok"
+stop
+
+# --- PDF: a scan made searchable (OCR) -----------------------------------------
+pdftoppm -r 100 -f 1 -l 1 -singlefile -png "$SB/original.pdf" "$D/scan"
+"$BIN" topdf "$D/scan.png" -o "$D/scan.pdf" >/dev/null || fail "topdf"
+pdftotext "$D/scan.pdf" - | grep -q "Test form" && fail "the scan has text already"
+if command -v tesseract >/dev/null && tesseract --list-langs 2>/dev/null | grep -qx eng; then
+  start "$D/scan.pdf"
+  sleep 1
+  key m; key o
+  wait_for 60 test -f "$D/scan-searchable.pdf" || fail "no searchable copy"
+  sleep 0.5
+  pdftotext "$D/scan-searchable.pdf" - | grep -qi "test form" || fail "OCR did not find the text"
+  echo "OCR ok"
+  stop
+else
+  echo "no tesseract: OCR skipped"
+fi
+
+# --- recent files and the page a PDF was left on -------------------------------
+start "$D/text.pdf"
+sleep 1
+key Next; sleep 0.5
+key q
+wait_for 5 gone || fail "q did not quit"
+grep -q "	1	$D/text.pdf\$" "$XDG_STATE_HOME/nirueditview/recent.tsv" || fail "the page is not kept: $(cat "$XDG_STATE_HOME/nirueditview/recent.tsv")"
+start
+sleep 0.5; shot recent
+key Return; sleep 1
+xdotool getwindowname "$W" | grep -q "text.pdf" || fail "Enter in the recent list did not open text.pdf"
+echo "recent files and the last page ok"
+stop
+
+# --- pictures: enhance, colour, detail, watermark, frame, colour picker -------
+start "$P/a10.jpg"
+key shift+a; sleep 0.3
+key shift+l; key Up; key Up; key Left; sleep 0.3; shot colour; key Return
+key d; key Right; key Right; sleep 0.3; shot detail; key Return
+key w; type_text "NIRU"; key Return; key Up; key Up; sleep 0.3; shot watermark; key Return
+key shift+f; key Up; sleep 0.3; shot frame; key Return
+key ctrl+s
+wait_for 5 test -f "$P/a10-edited.jpg" || fail "no copy after the picture edits"
+[ "$(dims "$P/a10-edited.jpg")" = "324x224" ] || fail "the frame is not there: $(dims "$P/a10-edited.jpg")"
+key shift+c
+xdotool mousemove 600 430; sleep 0.3; shot picker
+xdotool click 1; sleep 0.5
+got=$(xclip -o -selection clipboard 2>/dev/null || true)
+echo "$got" | grep -Eq '^#[0-9a-f]{6}$' || fail "the colour picker copied '$got'"
+echo "enhance, colour, detail, watermark, frame, colour picker ($got) ok"
+stop
+
+# --- batch from the gallery -----------------------------------------------------
+start "$P/a1.jpg"
+key g; sleep 1
+key ctrl+a; key b; sleep 0.3; shot batch
+key Right; key Down; key Right
+key Down; key Down; key Down; key Down; key Down
+key Return
+wait_for 30 sh -c "ls -d '$P'/batch-* >/dev/null 2>&1" || fail "no batch folder"
+B=$(ls -d "$P"/batch-* | head -1)
+wait_for 30 test -f "$B/a1.jpg" || fail "a1.jpg is not in $B"
+sleep 1
+[ "$(dims "$B/a1.jpg")" = "600x400" ] || fail "the batch did not halve a1: $(dims "$B/a1.jpg")"
+[ -f "$B/a2.jpg" ] || fail "a2.png was not converted to JPEG: $(ls "$B")"
+[ "$(dims "$P/a1.jpg")" = "1200x800" ] || fail "the original changed"
+echo "batch from the gallery ok ($(ls "$B" | wc -l) pictures in $(basename "$B"))"
+stop
+
+# --- the command line ------------------------------------------------------------
+"$BIN" batch --resize 50% --format png --rename "{name}-{n:3}" --out "$SB/cli" "$P/a1.jpg" "$P/a10.jpg" >/dev/null || fail "batch on the command line"
+[ "$(dims "$SB/cli/a1-001.png")" = "600x400" ] || fail "cli batch: $(ls "$SB/cli")"
+printf 'pw\n' | "$BIN" lock "$D/text.pdf" -o "$SB/l.pdf" >/dev/null || fail "lock on the command line"
+pdftotext -upw pw "$SB/l.pdf" - | grep -q "Test form" || fail "cli lock"
+"$BIN" redact "$D/text.pdf" --find "Test form" -o "$SB/r.pdf" >/dev/null || fail "redact on the command line"
+pdftotext "$SB/r.pdf" - | grep -q "Test form" && fail "cli redact left the text"
+"$BIN" compress "$D/scan.pdf" -o "$SB/c.pdf" >/dev/null || fail "compress on the command line"
+pdfinfo "$SB/c.pdf" >/dev/null || fail "the smaller copy is not a PDF"
+echo "command line: batch, lock, redact, compress ok"
+if command -v heif-enc >/dev/null; then
+  ffmpeg -loglevel error -f lavfi -i testsrc=size=640x360 -frames:v 1 "$SB/h.png"
+  heif-enc -q 80 -o "$P/photo.heic" "$SB/h.png" >/dev/null 2>&1 || fail "heif-enc"
+  "$BIN" batch --format jpg --out "$SB/heic" "$P/photo.heic" >/dev/null || fail "HEIC batch"
+  [ "$(dims "$SB/heic/photo.jpg")" = "640x360" ] || fail "HEIC: $(ls "$SB/heic")"
+  start "$P/photo.heic"; sleep 1; shot heic; stop
+  echo "HEIC opened and converted ok"
+else
+  echo "no heif-enc: HEIC skipped"
+fi
 echo "PASS"

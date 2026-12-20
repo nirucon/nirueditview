@@ -1,3 +1,71 @@
+# NIRUEDITVIEW 0.7.0 (2026-12-20)
+
+Everyday picture and PDF work without another program: notes and marks on
+PDFs, true redaction, OCR, smaller and locked copies, printing; more picture
+edits, HEIC and camera RAW, and batches of many pictures at once.
+
+PDF
+- **Notes and marks:** `H` highlight, `U` underline, `Shift+X` strike out
+  (drag over the text, or choose it first), `N` a sticky note, `Shift+D`
+  freehand ink, `K` their colour. Standard annotations with appearances,
+  written as an incremental update (`form-annotated.pdf`), so every viewer
+  shows them. `A` lists them: `Enter` goes there, `E` changes the text,
+  `Delete` removes; a click on a note changes it. `Ctrl+Z` and `Ctrl+Y`
+  undo and redo them.
+- **Redaction** (`R`): boxes dragged, text chosen, or every place found
+  (`M`, `R`). `Ctrl+S` asks, then the text, pictures and drawings under the
+  boxes are removed for real: the pages concerned become pictures with the
+  boxes burnt in (checked with `pdftotext`), their remaining text read again
+  by OCR when Tesseract is installed, and their form fields removed.
+- **Tools** (`M`): OCR (Tesseract, Swedish and English, an invisible text
+  layer, pages with text left alone), a smaller copy, a copy locked with a
+  password (AES-256), every page as PNG or JPEG.
+- **Locked PDFs** open after a password prompt (shown as dots); the
+  unlocked copy stays in the private runtime folder; what is saved from it
+  is locked again with the same password.
+- **Outline** (`B`), **links** (a click follows them; web and mail links
+  open in the browser, the bottom bar shows where a link goes), **two pages
+  side by side** (`2`).
+- **Print** (`Ctrl+P`, pictures too): printer, pages and copies, through
+  CUPS `lp`.
+- **Recent files** (`Ctrl+O`, shown when started without a file); a PDF
+  opens on the page it was left on.
+
+Pictures
+- **Auto-enhance** (`Shift+A`), **colour** (`Shift+L`: saturation and
+  warmth), **detail** (`D`: blur or sharpen), **watermark** (`W`: a text or
+  a dropped logo, placed in a corner or the middle, sized and faded),
+  **frame** (`Shift+F`), each previewed before `Enter`. **Colour picker**
+  (`Shift+C`): a click copies `#rrggbb`.
+- **HEIC, HEIF, AVIF** (libheif's `heif-dec`, run only for such a file) and
+  **camera RAW** (the embedded preview, or LibRaw when it is small). Edits
+  of them are saved as JPEG.
+- **Batch** (`Ctrl+B`, `B` in the gallery; `M` marks, `Ctrl+A` all,
+  `Ctrl+click`): resize, convert with a quality, rename by a pattern, leave
+  out the location, write upright, or one PDF. In the background with
+  progress, `Esc` stops. Originals are never changed unless chosen (asked
+  first); by default a new folder `batch-DATE`, so undo is removing it.
+  `nirueditview --batch FILES` opens the panel (NIRUFM's "Batch edit
+  pictures").
+
+Command line
+- `nirueditview batch`, `topdf`, `pages`, `ocr`, `compress`, `lock`
+  (password on stdin), `redact`, `print`: the same tools without a window.
+
+Other
+- The desktop entry lists HEIC, HEIF, AVIF and RAW types and has a "Batch
+  edit pictures" action.
+- Opening a picture or a PDF does no more work than before: the outline,
+  links and annotations are read in the background after the first page is
+  drawn, and every decoder and tool is looked for only when needed.
+- Measured against 0.6.0 (static musl builds, private Xvfb on othala,
+  median of 7 interleaved runs): first frame unchanged within noise (a
+  12 MP photo about 64 ms, a PDF about 72 to 77 ms for both); memory +0.8
+  MB for a photo and +1.2 MB for a PDF (its outline, links and notes).
+  Binary 5.0 MB (was 4.2 MB).
+- Golden images: of the 15 views both versions show, 10 are identical
+  pixel for pixel; 5 differ only in the key hints of the bottom bar.
+
 # NIRUEDITVIEW 0.6.0 (2026-12-12)
 
 Nirufont via NIRUKIT 0.11.0; old fonts remain the fallback. The text is

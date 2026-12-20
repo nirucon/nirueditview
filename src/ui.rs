@@ -28,6 +28,11 @@ fn help_rows(map: &nirukit::keys::Keymap<crate::keymap::Act>, pdf: bool) -> Vec<
 
 impl App {
     pub fn draw(&mut self) {
+        let side = self.side_w();
+        if side != self.side_was {
+            self.side_was = side;
+            self.refit();
+        }
         let p = self.pal;
         let (w, h) = (self.cv.tile.w, self.cv.tile.h);
         let ground = if self.win.fullscreen || self.slides.is_some() {
@@ -58,6 +63,14 @@ impl App {
             self.draw_bars();
         } else if let Some((m, _, err)) = self.message.clone() {
             self.toast(&m, err);
+        }
+        if let Some((c, x, y)) = self.pick {
+            if self.tool == Tool::Pick && !self.gallery {
+                self.draw_swatch(c, x, y);
+            }
+        }
+        if self.panel.is_some() {
+            self.draw_panel();
         }
         if self.info {
             self.draw_info();
@@ -131,7 +144,7 @@ impl App {
                 let ch = px.len() / cw.max(1);
                 buf = turned_view(px, cw, ch, (iw, ih), z, deg, (self.ox, self.oy), vis);
             }
-            light_view(&mut buf, self.adjust);
+            buf = self.adjust_view(buf, vis, (iw, ih), z);
             self.cv
                 .picture(vis.x, vis.y, vis.w, vis.h, &buf, vis.w as usize, checker);
         } else {
@@ -158,7 +171,7 @@ impl App {
                 let (w, h) = (iw as usize, ih as usize);
                 buf = turned_view(full, w, h, (iw, ih), z, deg, (self.ox, self.oy), vis);
             }
-            light_view(&mut buf, self.adjust);
+            buf = self.adjust_view(buf, vis, (iw, ih), z);
             self.cv
                 .picture(vis.x, vis.y, vis.w, vis.h, &buf, vis.w as usize, checker);
         }
@@ -204,6 +217,7 @@ impl App {
             }
             self.cv.dashed(r, accent, 4);
         }
+        self.draw_border_preview();
         if let Some((a, b)) = self.crop {
             let r = rect_of(self.to_screen(a), self.to_screen(b));
             // Darken what is cut away.
@@ -271,6 +285,7 @@ impl App {
                 }
             }
             self.draw_pdf_marks(i, x, y);
+            self.draw_pdf_extras(i, x, y);
             let Doc::Pdf(d) = &self.doc else { return };
             let stamps: Vec<(usize, pdf::Stamp)> = d
                 .stamps
@@ -478,12 +493,21 @@ impl App {
             let label = pr.label.clone();
             let text = pr.text.clone();
             let lw = self.ui.draw(&mut self.cv, 10, by, &label, size, p.mark());
+            let text = if pr.secret {
+                "\u{2022}".repeat(text.chars().count())
+            } else {
+                text
+            };
             let tw = self
                 .ui
                 .draw(&mut self.cv, 10 + lw + 8, by, &text, size, p.foreground);
             if !matches!(
                 pr.ask,
-                crate::app::Ask::Overwrite | crate::app::Ask::Trash | crate::app::Ask::Unsaved(_)
+                crate::app::Ask::Overwrite
+                    | crate::app::Ask::Trash
+                    | crate::app::Ask::Unsaved(_)
+                    | crate::app::Ask::Redact
+                    | crate::app::Ask::BatchReplace
             ) {
                 self.cv.fill(
                     Rect::new(10 + lw + 8 + tw + 1, by, 2, size.height),
@@ -513,9 +537,22 @@ impl App {
             self.ui.draw(&mut self.cv, x, by, &state, size, p.muted);
             return;
         }
-        let (text, color) = match &self.message {
-            Some((m, _, err)) => (m.clone(), if *err { p.error } else { p.foreground }),
-            None => (self.hints(), p.muted),
+        if let Some((status, frac)) = self.task_status() {
+            // Work running: a thin bar along the top edge of the bottom bar.
+            let fw = ((w as f64) * frac).round() as i32;
+            self.cv.fill(Rect::new(0, h - b, fw, 2), p.mark());
+            if self.message.is_none() {
+                let t = self
+                    .ui
+                    .ellipsize(&format!("{status}   (Esc stops a batch)"), size, w - 20);
+                self.ui.draw(&mut self.cv, 10, by, &t, size, p.foreground);
+                return;
+            }
+        }
+        let (text, color) = match (&self.message, &self.hover) {
+            (Some((m, _, err)), _) => (m.clone(), if *err { p.error } else { p.foreground }),
+            (None, Some(h)) => (h.clone(), p.foreground),
+            (None, None) => (self.hints(), p.muted),
         };
         let text = self.ui.ellipsize(&text, size, w - 20);
         self.ui.draw(&mut self.cv, 10, by, &text, size, color);
@@ -523,7 +560,15 @@ impl App {
 
     fn hints(&self) -> String {
         if self.gallery {
-            return "Arrows choose   Enter opens   Esc back   ? help".into();
+            return if self.marks.is_empty() {
+                "Arrows choose   Enter opens   M marks   Ctrl+A all   B batch   Esc back   ? help"
+                    .into()
+            } else {
+                format!(
+                    "{} marked   M marks   Ctrl+A all   B batch   Esc back",
+                    self.marks.len()
+                )
+            };
         }
         if let Some(a) = &self.adjust {
             return a.label();
@@ -538,12 +583,25 @@ impl App {
             Doc::Pdf(d) if d.sel.is_some() => {
                 "Drag moves   corner resizes   arrows nudge   Delete removes   Ctrl+S saves a signed copy".into()
             }
-            Doc::Pdf(d) if d.info.form => "E fill in the form   S sign   T text   D date   Ctrl+F find   P pages   Ctrl+S save a copy   ? help".into(),
-            Doc::Pdf(_) => "S sign   T text   D date   Ctrl+F find   Shift+drag choose text   P pages   Ctrl+S save a copy   ? help".into(),
+            Doc::Pdf(_) if self.tool != Tool::None => {
+                let colour = if self.tool.annotates() {
+                    format!("   K colour: {}", crate::app::MARKS[self.mark_ink].1)
+                } else {
+                    String::new()
+                };
+                format!("{}{colour}   Esc done", self.tool.label())
+            }
+            Doc::Pdf(d) if !d.redactions.is_empty() => format!(
+                "{} area{} to remove   Ctrl+S saves a redacted copy   Ctrl+Z undoes",
+                d.redactions.len(),
+                if d.redactions.len() == 1 { "" } else { "s" }
+            ),
+            Doc::Pdf(d) if d.info.form => "E fill in the form   S sign   H highlight   N note   Ctrl+F find   M tools   Ctrl+S save a copy   ? help".into(),
+            Doc::Pdf(_) => "S sign   H highlight   N note   A notes   B outline   Ctrl+F find   M tools   Ctrl+S save a copy   ? help".into(),
             Doc::Pic(_) if self.tool != Tool::None => {
                 format!("{}   ink {}   line {} px   Esc done", self.tool.label(), INKS[self.ink].1, self.width)
             }
-            Doc::Pic(_) => "Arrows next   G gallery   S slideshow   R rotate   C crop   P pen   X pixelate   ? help".into(),
+            Doc::Pic(_) => "Arrows next   G gallery   R rotate   C crop   Shift+A enhance   Shift+L colour   W watermark   ? help".into(),
             _ => "? help".into(),
         }
     }
@@ -803,6 +861,131 @@ pub fn human(n: u64) -> String {
         format!("{:.0} kB", f / 1e3)
     } else {
         format!("{n} bytes")
+    }
+}
+
+impl App {
+    /// The part `vis` of the picture as the adjustment will make it.
+    fn adjust_view(
+        &mut self,
+        mut buf: Vec<u32>,
+        vis: Rect,
+        (iw, ih): (u32, u32),
+        z: f64,
+    ) -> Vec<u32> {
+        match self.adjust {
+            Some(Adjust::Light { .. }) => light_view(&mut buf, self.adjust),
+            Some(Adjust::Colour { sat, warm }) => picture::colour_argb(&mut buf, sat, warm),
+            Some(Adjust::Detail { amount }) if amount != 0 => {
+                buf = picture::detail_argb(
+                    &buf,
+                    vis.w as usize,
+                    vis.h as usize,
+                    amount,
+                    iw.max(ih) as f64,
+                    z,
+                );
+            }
+            Some(Adjust::Watermark {
+                place,
+                size,
+                opacity,
+            }) => {
+                let want = (iw * size / 100).max(8);
+                if self.wm_layer.as_ref().is_none_or(|l| l.width() != want) {
+                    self.wm_layer = self.watermark_layer(want);
+                }
+                if let Some(layer) = &self.wm_layer {
+                    let (lw, lh) = layer.dimensions();
+                    let (lx, ly) = picture::watermark_at(place, iw, ih, lw, lh);
+                    let a = opacity as f32 / 100.0;
+                    for y in 0..vis.h {
+                        let iy = (((vis.y + y) as f64 + 0.5 - self.oy) / z).floor() as i64 - ly;
+                        if iy < 0 || iy >= lh as i64 {
+                            continue;
+                        }
+                        for x in 0..vis.w {
+                            let ix = (((vis.x + x) as f64 + 0.5 - self.ox) / z).floor() as i64 - lx;
+                            if ix < 0 || ix >= lw as i64 {
+                                continue;
+                            }
+                            let p = layer.get_pixel(ix as u32, iy as u32).0;
+                            let k = p[3] as f32 / 255.0 * a;
+                            if k <= 0.0 {
+                                continue;
+                            }
+                            let d = &mut buf[(y * vis.w + x) as usize];
+                            let mut out = *d & 0xff00_0000;
+                            for (c, sh) in [16u32, 8, 0].iter().enumerate() {
+                                let v = ((*d >> sh) & 0xff) as f32 * (1.0 - k) + p[c] as f32 * k;
+                                out |= (v.round() as u32) << sh;
+                            }
+                            *d = out | 0xff00_0000;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        buf
+    }
+
+    /// The frame being chosen, drawn around the picture on screen.
+    pub fn draw_border_preview(&mut self) {
+        let Some(Adjust::Border { width, colour }) = self.adjust else {
+            return;
+        };
+        let Doc::Pic(d) = &self.doc else { return };
+        let (iw, ih) = d.shown().dimensions();
+        let z = self.zoom;
+        let b = ((iw.max(ih) as f64 * width as f64 / 100.0).round() * z).max(1.0) as i32;
+        let (w, h) = (
+            (iw as f64 * z).round() as i32,
+            (ih as f64 * z).round() as i32,
+        );
+        let (x, y) = (self.ox.round() as i32, self.oy.round() as i32);
+        let rgb = crate::app::FRAMES[colour % crate::app::FRAMES.len()].0;
+        let c = (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32;
+        for r in [
+            Rect::new(x - b, y - b, w + 2 * b, b),
+            Rect::new(x - b, y + h, w + 2 * b, b),
+            Rect::new(x - b, y, b, h),
+            Rect::new(x + w, y, b, h),
+        ] {
+            self.cv.fill(r, c);
+        }
+    }
+
+    /// The colour under the pointer: a swatch and its #rrggbb.
+    fn draw_swatch(&mut self, c: u32, x: i32, y: i32) {
+        let p = self.pal;
+        let size = self.ui.size(self.font_px);
+        let text = format!("#{c:06x}");
+        let tw = self.ui.width(&text, size);
+        let sw = size.height + 4;
+        let w = sw + tw + 18;
+        let h = sw + 8;
+        let (mut bx, mut by) = (x + 18, y + 18);
+        if bx + w > self.cv.tile.w {
+            bx = x - 18 - w;
+        }
+        if by + h > self.cv.tile.h {
+            by = y - 18 - h;
+        }
+        let r = Rect::new(bx, by, w, h);
+        self.cv.fill(r, p.background);
+        self.cv.frame(r, p.border, 1);
+        let s = Rect::new(bx + 4, by + 4, sw, sw);
+        self.cv.fill(s, c);
+        self.cv.frame(s, 0x808080, 1);
+        self.ui.draw(
+            &mut self.cv,
+            bx + sw + 12,
+            by + (h - size.height) / 2,
+            &text,
+            size,
+            p.foreground,
+        );
     }
 }
 

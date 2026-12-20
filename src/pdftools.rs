@@ -36,14 +36,14 @@ pub struct TextSel {
 }
 
 impl App {
-    fn pdf(&self) -> Option<&PdfDoc> {
+    pub fn pdf(&self) -> Option<&PdfDoc> {
         match &self.doc {
             Doc::Pdf(d) => Some(d),
             _ => None,
         }
     }
 
-    fn pdf_mut(&mut self) -> Option<&mut PdfDoc> {
+    pub fn pdf_mut(&mut self) -> Option<&mut PdfDoc> {
         match &mut self.doc {
             Doc::Pdf(d) => Some(d),
             _ => None,
@@ -60,7 +60,7 @@ impl App {
         }
         if !d.words_asked {
             d.words_asked = true;
-            let path = d.path.clone();
+            let path = d.src.clone();
             self.jobs.ask(Job::Words { path });
         }
         false
@@ -68,7 +68,7 @@ impl App {
 
     pub fn words_done(&mut self, path: PathBuf, r: Result<pdftext::Words, String>) {
         let Some(d) = self.pdf_mut() else { return };
-        if d.path != path {
+        if !d.is_mine(&path) {
             return;
         }
         match r {
@@ -293,7 +293,7 @@ impl App {
         }
         let Some(d) = self.pdf_mut() else { return };
         if d.fields.is_none() {
-            match forms::read(&d.path, &d.info.pages) {
+            match forms::read(&d.src, &d.info.pages) {
                 Ok(f) => d.fields = Some(f),
                 Err(e) => {
                     self.flash(&format!("Cannot read the form: {e}"), true);
@@ -487,7 +487,7 @@ impl App {
         }
         let cur = self.current_page(d);
         let n = d.info.pages.len();
-        let path = d.path.clone();
+        let path = d.src.clone();
         if let Some(d) = self.pdf_mut() {
             if d.plan.is_none() {
                 d.plan = Some(Plan::new(path, n));
@@ -795,6 +795,7 @@ impl App {
                 path,
                 page,
                 dpi: STRIP_DPI,
+                gen: 0,
             });
         }
     }
