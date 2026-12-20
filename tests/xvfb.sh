@@ -442,14 +442,21 @@ pdftotext "$SB/r.pdf" - | grep -q "Test form" && fail "cli redact left the text"
 "$BIN" compress "$D/scan.pdf" -o "$SB/c.pdf" >/dev/null || fail "compress on the command line"
 pdfinfo "$SB/c.pdf" >/dev/null || fail "the smaller copy is not a PDF"
 echo "command line: batch, lock, redact, compress ok"
-if command -v heif-enc >/dev/null; then
-  ffmpeg -loglevel error -f lavfi -i testsrc=size=640x360 -frames:v 1 "$SB/h.png"
-  heif-enc -q 80 -o "$P/photo.heic" "$SB/h.png" >/dev/null 2>&1 || fail "heif-enc"
-  "$BIN" batch --format jpg --out "$SB/heic" "$P/photo.heic" >/dev/null || fail "HEIC batch"
-  [ "$(dims "$SB/heic/photo.jpg")" = "640x360" ] || fail "HEIC: $(ls "$SB/heic")"
-  start "$P/photo.heic"; sleep 1; shot heic; stop
-  echo "HEIC opened and converted ok"
+# HEIC from heif-enc, else AVIF from ffmpeg (whichever encoder there is);
+# read back through heif-dec or heif-convert.
+ffmpeg -loglevel error -f lavfi -i testsrc=size=640x360 -frames:v 1 "$SB/h.png"
+HP=""
+if command -v heif-enc >/dev/null && heif-enc -q 80 -o "$P/photo.heic" "$SB/h.png" >/dev/null 2>&1; then
+  HP=$P/photo.heic
+elif ffmpeg -loglevel error -y -i "$SB/h.png" -c:v libaom-av1 -still-picture 1 "$P/photo.avif" 2>/dev/null; then
+  HP=$P/photo.avif
+fi
+if [ -n "$HP" ] && { command -v heif-dec >/dev/null || command -v heif-convert >/dev/null; }; then
+  "$BIN" batch --format jpg --out "$SB/heic" "$HP" >/dev/null || fail "$(basename "$HP") batch"
+  [ "$(dims "$SB/heic/photo.jpg")" = "640x360" ] || fail "$(basename "$HP"): $(ls "$SB/heic")"
+  start "$HP"; sleep 1; shot heic; stop
+  echo "$(basename "$HP") opened and converted ok"
 else
-  echo "no heif-enc: HEIC skipped"
+  echo "no HEIC or AVIF encoder or decoder: skipped"
 fi
 echo "PASS"
