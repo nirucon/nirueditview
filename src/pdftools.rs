@@ -5,7 +5,6 @@
 //! starts when it is asked for; nothing is read when a PDF opens.
 use crate::app::{name_of, App, Ask, Doc, PageRaster, PdfDoc};
 use crate::canvas::{Draw, Rect};
-use crate::forms::{self, Kind};
 use crate::jobs::Job;
 use crate::pdfpages::{self, Plan};
 use crate::pdftext;
@@ -16,8 +15,6 @@ use std::path::{Path, PathBuf};
 /// 211 pixels); no zoom of the document view uses it.
 pub const STRIP_DPI: u32 = 18;
 pub const F3: u32 = 0xffc0;
-pub const TAB: u32 = 0xff09;
-pub const ISO_LEFT_TAB: u32 = 0xfe20;
 
 pub struct Find {
     pub text: String,
@@ -285,38 +282,6 @@ impl App {
 
     // ------------------------------------------------------------ forms
 
-    pub fn toggle_form(&mut self) {
-        if self.form {
-            self.form = false;
-            self.field_sel = None;
-            return;
-        }
-        let Some(d) = self.pdf_mut() else { return };
-        if d.fields.is_none() {
-            match forms::read(&d.src, &d.info.pages) {
-                Ok(f) => d.fields = Some(f),
-                Err(e) => {
-                    self.flash(&format!("Cannot read the form: {e}"), true);
-                    return;
-                }
-            }
-        }
-        let n = d.fields.as_ref().map_or(0, |f| f.len());
-        if n == 0 {
-            self.flash("This PDF has no form to fill in", false);
-            return;
-        }
-        self.form = true;
-        self.field_sel = None;
-        self.flash(
-            &format!(
-                "{n} field{}: click one or Tab to it, Enter or Space fills it in; Ctrl+S saves a filled copy",
-                if n == 1 { "" } else { "s" }
-            ),
-            false,
-        );
-    }
-
     /// The field and widget under a screen point.
     pub fn field_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let d = self.pdf()?;
@@ -333,141 +298,6 @@ impl App {
                 })
                 .map(|k| (i, k))
         })
-    }
-
-    /// A click in form mode: true when it was on a field.
-    pub fn form_click(&mut self, x: i32, y: i32) -> bool {
-        let Some((i, k)) = self.field_at(x, y) else {
-            return false;
-        };
-        self.field_sel = Some(i);
-        self.fill_field(i, k);
-        true
-    }
-
-    /// Fill in field `i` (its widget `k`): a box is ticked or cleared, a
-    /// radio button chosen, text and choices asked for.
-    fn fill_field(&mut self, i: usize, k: usize) {
-        let Some(f) = self
-            .pdf_mut()
-            .and_then(|d| d.fields.as_mut())
-            .and_then(|f| f.get_mut(i))
-        else {
-            return;
-        };
-        if f.read_only {
-            let m = format!("{} cannot be changed", f.name);
-            self.flash(&m, false);
-            return;
-        }
-        match &f.kind {
-            Kind::Check => {
-                let on = f.widgets[k].on.clone().unwrap_or_else(|| "Yes".into());
-                f.value = if f.value == on { "Off".into() } else { on };
-                f.changed = true;
-            }
-            Kind::Radio => {
-                if let Some(on) = f.widgets[k].on.clone() {
-                    f.value = on;
-                    f.changed = true;
-                }
-            }
-            Kind::Text { .. } => {
-                let (label, text) = (format!("{}:", f.name), f.value.clone());
-                self.ask_with(Ask::Field(i), &label, text);
-            }
-            Kind::Choice { options, .. } => {
-                let list: Vec<String> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(n, (_, s))| format!("{} {s}", n + 1))
-                    .collect();
-                let label = format!("{} ({}):", f.name, list.join(", "));
-                let text = forms::shown_value(f);
-                self.ask_with(Ask::Field(i), &label, text);
-            }
-        }
-        self.dirty = true;
-    }
-
-    pub fn field_submit(&mut self, i: usize, text: &str) {
-        let Some(f) = self
-            .pdf_mut()
-            .and_then(|d| d.fields.as_mut())
-            .and_then(|f| f.get_mut(i))
-        else {
-            return;
-        };
-        match forms::choose(&f.kind, text) {
-            Some(v) => {
-                if v != f.value {
-                    f.value = v;
-                    f.changed = true;
-                }
-            }
-            None => {
-                let m = format!("{} has no such choice", f.name);
-                self.flash(&m, true);
-            }
-        }
-    }
-
-    /// Keys in form mode; false for keys it leaves to the view.
-    pub fn form_key(&mut self, sym: u32, shift: bool) -> bool {
-        let n = self
-            .pdf()
-            .and_then(|d| d.fields.as_ref())
-            .map_or(0, |f| f.len());
-        if n == 0 {
-            return false;
-        }
-        match sym {
-            TAB | ISO_LEFT_TAB => {
-                let back = shift || sym == ISO_LEFT_TAB;
-                let next = match self.field_sel {
-                    None if back => n - 1,
-                    None => 0,
-                    Some(i) if back => (i + n - 1) % n,
-                    Some(i) => (i + 1) % n,
-                };
-                self.field_sel = Some(next);
-                self.show_field(next);
-            }
-            keys::RETURN | keys::KP_ENTER | 0x20 => {
-                let Some(i) = self.field_sel else {
-                    return false;
-                };
-                self.fill_field(i, 0);
-            }
-            keys::ESCAPE => {
-                if self.field_sel.take().is_none() {
-                    self.form = false;
-                }
-            }
-            _ => return false,
-        }
-        self.dirty = true;
-        true
-    }
-
-    fn show_field(&mut self, i: usize) {
-        let Some(w) = self
-            .pdf()
-            .and_then(|d| d.fields.as_ref())
-            .and_then(|f| f.get(i))
-            .and_then(|f| f.widgets.first())
-            .cloned()
-        else {
-            return;
-        };
-        let v = self.view();
-        let Doc::Pdf(d) = &self.doc else { return };
-        let (_, y, _, _) = self.page_rect(d, w.page);
-        let (top, bottom) = (y + w.rect[1] * self.zoom, y + w.rect[3] * self.zoom);
-        if top < v.y as f64 || bottom > (v.y + v.h) as f64 {
-            self.scroll = (d.tops[w.page] + w.rect[1]) * self.zoom + 20.0 - v.h as f64 / 3.0;
-            self.clamp_pan();
-        }
     }
 
     // ------------------------------------------------------------ pages view
@@ -822,7 +652,6 @@ impl App {
                 ((b[3] - b[1]) * z).ceil().max(1.0) as i32 + 1,
             )
         };
-        let mark = self.pal.mark();
         if let Some(f) = &self.find {
             let rects: Vec<(Rect, bool)> = f
                 .hits
@@ -850,79 +679,8 @@ impl App {
                 }
             }
         }
-        if self.form {
-            let Doc::Pdf(d) = &self.doc else { return };
-            let Some(fields) = &d.fields else { return };
-            let mut draws = Vec::new();
-            for (k, f) in fields.iter().enumerate() {
-                for w in f.widgets.iter().filter(|w| w.page == i) {
-                    draws.push((to_rect(&w.rect), k, f.clone(), w.clone()));
-                }
-            }
-            for (r, k, f, w) in draws {
-                let sel = self.field_sel == Some(k);
-                if f.changed {
-                    self.cv.fill(r, 0xffffff);
-                }
-                self.cv
-                    .tint(r, if f.read_only { 0x888888 } else { 0x2f6fdf }, 40);
-                self.cv.frame(r, if sel { mark } else { 0x7a9ad0 }, 1);
-                if sel {
-                    self.cv.frame(r.inset(-1), mark, 1);
-                }
-                if !f.changed {
-                    continue;
-                }
-                match &f.kind {
-                    Kind::Check | Kind::Radio => {
-                        if f.is_on(&w) {
-                            let s = r.inset((r.w.min(r.h) / 5).max(1));
-                            let pts = if matches!(f.kind, Kind::Check) {
-                                vec![
-                                    (s.x as f64, (s.y + s.h / 2) as f64),
-                                    ((s.x + s.w / 3) as f64, (s.y + s.h) as f64),
-                                    ((s.x + s.w) as f64, s.y as f64),
-                                ]
-                            } else {
-                                Vec::new()
-                            };
-                            if pts.is_empty() {
-                                self.cv.fill(s, 0x111111);
-                            } else {
-                                self.cv.stroke(&pts, 0x111111, (z * 1.6).max(1.5));
-                            }
-                        }
-                    }
-                    _ => {
-                        let size = if f.size > 0.0 {
-                            f.size
-                        } else {
-                            ((w.rect[3] - w.rect[1]) * 0.7).clamp(4.0, 12.0)
-                        };
-                        let px = (size * z) as f32;
-                        if px >= 3.0 {
-                            let fs = self.sans.size(px);
-                            let text = forms::shown_value(&f);
-                            let line = text.lines().next().unwrap_or("").to_string();
-                            let ty = if matches!(f.kind, Kind::Text { multiline: true }) {
-                                r.y + 2
-                            } else {
-                                r.y + (r.h - fs.height) / 2
-                            };
-                            let line = self.sans.ellipsize(&line, fs, r.w - 4);
-                            self.sans.draw(
-                                &mut self.cv,
-                                r.x + (2.0 * z) as i32,
-                                ty,
-                                &line,
-                                fs,
-                                0x111111,
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        self.draw_fields(i, x, y);
+        self.draw_target_hint(i, x, y);
     }
 
     pub fn draw_pages(&mut self) {

@@ -1,3 +1,76 @@
+# NIRUEDITVIEW 0.8.0 (2026-12-22)
+
+PDF forms filled in as easily as with a web "fill and sign" tool, entirely
+on your own computer.
+
+Fill in and sign
+- **Forms open ready to fill:** the fields are softly lit up, required ones
+  in red with a red corner. Click a field and type where it is (`E` shows or
+  hides the fill bar). `Tab` and `Shift+Tab` follow the PDF's own order,
+  `Ctrl+Enter` goes to the next empty field; check boxes and radio buttons
+  tick with a click or `Space`, lists open under the field. Multi-line
+  fields wrap and shrink to fit; comb fields put each character in its box;
+  a field's length limit is kept.
+- **Click and type on flat PDFs and scans:** with the fill bar, a click
+  anywhere puts a text cursor there; `Enter` starts a new line. The page's
+  lines and boxes are found in the background the first time it is clicked
+  (from the page as drawn, so scanned forms work too): text sits on the
+  line, fits inside a box, gets one box per character in a row of boxes,
+  and a click in a small square box ticks it. The place under the pointer
+  is outlined first.
+- **Marks:** ✓ ✗ ● from the bar or `X` (again for the next), one click
+  each, centred in the box under the pointer; a second click clears it.
+- **Everything stays editable:** click a text to change it, drag to move,
+  the corner resizes, arrows nudge, `Delete` removes; `Ctrl+Z` and `Ctrl+Y`
+  undo and redo every filling step, form values included.
+- **My details** (`Ctrl+D`): name, address, postcode, city, phone, e-mail,
+  personnummer, organisation and number, kept only on this computer
+  (`~/.config/nirueditview/details.toml`, mode 600). Put one in from the
+  picker; a field asking for one shows it underneath (click or
+  `Ctrl+Space`); `Ctrl+Shift+D` fills every empty field that fits.
+- **Signature and initials:** `Shift+I` draws and keeps initials like the
+  signature; both are put with one click, settled on the signing line under
+  the pointer, and pen or finger strokes are smoothed. `Ctrl+E` puts the
+  chosen stamp on every page.
+- **Date** (`D`): Swedish `2026-12-22` by default; `D` on a placed date
+  switches format (`22 december 2026`, `22/12/2026`, `22.12.2026`,
+  `12/22/2026`, `December 22, 2026`).
+- **Picture** (`Shift+P` or drop one): a photo, logo or ID scan, moved and
+  scaled like the signature (photos are stored as JPEG).
+- **Text style** (`Shift+T`, `Ctrl+Up`/`Ctrl+Down`): Sans, Serif or Mono
+  (Liberation; a handwriting face only when one is installed), size, black
+  or blue, alignment; remembered.
+- **Saving:** `Ctrl+S` writes `name (filled).pdf` (still fillable, an
+  incremental update); `Ctrl+Shift+S` writes `name (filled, locked).pdf`
+  with the values drawn into the pages and the fields removed. The original
+  is never changed; empty required fields are named when saving. Fonts are
+  embedded as subsets with a ToUnicode map, so å, ä and ö look the same in
+  every viewer and can be copied and searched.
+- **Make a flat form fillable** (Save menu): real AcroForm fields where its
+  lines, boxes, combs and check boxes are, named after their labels
+  (`name (fillable).pdf`).
+- XFA forms are recognised and said to be unsupported (type on the page
+  instead); encrypted PDFs that allow form filling open and are filled
+  without a password.
+
+Changed
+- A signed, typed or filled copy is now `name (filled).pdf` (was
+  `name-signed.pdf` or `name-filled.pdf`); filling a filled copy again
+  gives `name (filled 2).pdf`.
+- `T` no longer asks for the text: click where it goes and type. `X` puts
+  marks instead of a cross that follows the pointer.
+- Text typed into the window understands AltGr (`@`, `{`) and dead keys
+  (é, ü, ñ).
+
+Tests
+- Unit tests for embedded fonts (subset, widths, ToUnicode), line and box
+  detection, snapping, comb layout, åäö through `pdftotext`, flattening,
+  `qpdf --check`, my details matching and their private file.
+- `tests/xvfb.sh` fills an AcroForm with every kind of field, a vector flat
+  form and the same form scanned (checking that text sits on the line and
+  digits land in their boxes), makes a flat form fillable, and fills an
+  encrypted form. CI installs `qpdf`.
+
 # NIRUEDITVIEW 0.7.0 (2026-12-20)
 
 Everyday picture and PDF work without another program: notes and marks on

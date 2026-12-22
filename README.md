@@ -2,8 +2,9 @@
 
 Pictures and PDFs for [NIRUX](https://github.com/nirucon/nirux): a fast viewer
 with a gallery and a slideshow, picture edits (colour, auto-enhance, sharpen,
-watermark, frame) and batches of many pictures at once; on PDFs highlights,
-notes and freehand ink, true redaction, signatures, forms, OCR for scans,
+watermark, frame) and batches of many pictures at once; on PDFs form filling
+as easy as a web "fill and sign" tool but on your own computer, highlights,
+notes and freehand ink, true redaction, signatures, OCR for scans,
 smaller and password-locked copies, an outline, links, printing, and pages
 turned, moved, removed, merged and split. Rust and X11, in the NIRU theme, a
 few megabytes of memory. No other program to install for everyday picture and
@@ -71,20 +72,66 @@ It is the default viewer for photos and PDFs in NIRUX.
   copies, through CUPS (`lp`).
 - **Wallpaper** (`Shift+W`): the picture becomes the desktop wallpaper
   through NIRUWALLPAPER (`niruwallpaper set`).
-- **PDF:** pages drawn by Poppler, scrolled as one long document. Put your
-  signature on a page (draw it once with the mouse or the touchpad, or drop a
-  picture of it), add text, today's date or a cross, move and resize them, and
-  save a signed copy (`form-signed.pdf`). The copy is an incremental update:
-  the original bytes are kept and the additions follow them.
+- **PDF:** pages drawn by Poppler, scrolled as one long document.
+- **Fill in and sign** (everything stays on your computer):
+  - A PDF form opens with its fields softly lit up (required ones in red,
+    with a small red corner). Click a field and type; `Tab` and
+    `Shift+Tab` go on in the PDF's own order, `Ctrl+Enter` goes to the next
+    empty field. Check boxes and radio buttons tick with a click or
+    `Space`; lists open under the field. Long text in a multi-line field
+    wraps and shrinks to fit; a comb field (one box per character) puts
+    each character in its box.
+  - On a flat PDF or a scan, `E` shows the fill bar: click anywhere and
+    type, `Enter` for a new line. The lines and boxes of the page are found
+    when you first click it (in the background, from the page as drawn, so
+    scans work too): text sits on the line you clicked, fits inside a box,
+    and in a row of boxes each character gets its own box. A click in a
+    small square box ticks it.
+  - Marks: `X` (again for the next one) or the bar's ✓ ✗ ● buttons, then a
+    click puts the mark in the box under the pointer; a second click
+    takes it away.
+  - Everything put on a page stays editable: click a text to change it,
+    drag to move, drag the corner to resize, arrows nudge, `Delete`
+    removes. `Ctrl+Z` and `Ctrl+Y` undo and redo every step, the form's
+    values included.
+  - **My details** (`Ctrl+D`): name, address, postcode, city, phone,
+    e-mail, personnummer, organisation and its number, written once and
+    kept only on this computer (`~/.config/nirueditview/details.toml`, mode
+    600, never synced or logged). Pick one to put it in. A field whose name
+    asks for one of them shows it under the field (a click or
+    `Ctrl+Space` puts it in), and `Ctrl+Shift+D` (or the bar's "Fill from
+    my details") fills every empty field that fits at once.
+  - **Signature and initials** (`S`, `Shift+I`): drawn once with the mouse,
+    the touchpad, a pen or a finger (the line is smoothed), or dropped as a
+    picture; then put with one click, settled onto the signing line under
+    the pointer. `Ctrl+E` puts the initials (or any chosen stamp) on every
+    page at the same place.
+  - **Date** (`D`): today's date, Swedish style (`2026-12-22`) by default;
+    `D` on a date put on the page switches to the next format (`22
+    december 2026`, `22/12/2026`, `22.12.2026`, `12/22/2026`, `December 22,
+    2026`). The bar's Date button lists them.
+  - **Picture** (`Shift+P`, or drop one on the window): a photo, a logo or
+    an ID scan, moved and scaled like a signature.
+  - **Text style** (`Shift+T`): Sans, Serif, Mono (Liberation fonts; a
+    handwriting face is offered when one is installed), the size, black or
+    blue, left, centre or right. It changes the text chosen too, and is
+    remembered.
+  - **Saving:** `Ctrl+S` saves `name (filled).pdf`, still fillable;
+    `Ctrl+Shift+S` saves `name (filled, locked).pdf`, where the values are
+    drawn into the pages and the fields are gone. The original is never
+    changed. Saving says which required fields are still empty. Fonts are
+    embedded (a subset), so å, ä and ö show the same in every viewer and
+    can be copied and searched.
+  - **Make fillable** (the bar's Save menu): a copy of a flat form with
+    real form fields where its lines, boxes, combs and check boxes are,
+    named after the words beside them (`name (fillable).pdf`).
+  - XFA forms (made for Adobe Reader only) are recognised and said to be
+    unsupported; you can still type on their pages. An encrypted PDF that
+    allows filling in opens without a password and is filled the same way.
 - **Find** (`Ctrl+F`): type, and every place is lit up while the view goes to
   the first one; `Enter` goes to the next, `Shift+Enter` to the one before,
   `Esc` closes. **Copy text:** hold `Shift` and drag over it, then `Ctrl+C`.
   The text is read with Poppler (`pdftotext`) the first time it is needed.
-- **Forms** (`E`): fill in the fields of a PDF form (AcroForm): text, check
-  boxes, radio buttons, lists and drop-downs. Click a field or go to it with
-  `Tab`, `Enter` or `Space` fills it in. `Ctrl+S` saves `form-filled.pdf`
-  (an incremental update, each value with its own appearance, so every
-  viewer shows it).
 - **Pages** (`P`): every page as a thumbnail. `R` and `Shift+R` turn a page,
   `Delete` removes it, `Shift` and the arrows move it, `M` adds the pages of
   another PDF at the end (or drop a PDF on the window), `E` saves some pages
@@ -124,9 +171,11 @@ It is the default viewer for photos and PDFs in NIRUX.
 A signature added here is a picture on the page, the way a scanned signature
 is. It is not a cryptographic (digital) signature.
 
-Nothing of this is done when a file opens: the words of a PDF, its form and
-the page thumbnails are read the first time they are asked for, so opening
-a picture or a PDF is as quick as before.
+Nothing of this is done before the first page is on screen: a PDF's form is
+read with its links and outline in the background after that, and its words,
+the lines and boxes of a page and the page thumbnails are read the first
+time they are asked for, so opening a picture or a PDF is as quick as
+before.
 
 ## Keys
 
@@ -160,13 +209,17 @@ a picture or a PDF is as quick as before.
 | `E` | save as JPG (with a quality), PNG or WebP |
 | `Ctrl+L` | save a copy without location and camera details |
 | `Ctrl+Shift+S` | replace the original |
-| PDF `S`, `Shift+S` | put your signature, draw a new one |
-| PDF `T`, `D`, `X` | text, today's date, a cross |
-| PDF drag, corner, arrows | move, resize, nudge; `Delete` removes |
-| PDF `Ctrl+S` | save a signed (or filled) copy |
+| PDF `E` | the fill bar: click a field or anywhere on the page and type |
+| PDF `Tab`, `Shift+Tab`, `Ctrl+Enter` | next field, previous field, next empty field |
+| PDF `T`, `X`, `D` | type on the page, marks (✓ ✗ ●), today's date (`D` on a date: next format) |
+| PDF `S`, `Shift+S`, `Shift+I` | put your signature, draw a new one, your initials |
+| PDF `Ctrl+E`, `Shift+P` | the stamp chosen on every page, put a picture |
+| PDF `Ctrl+D`, `Ctrl+Shift+D`, `Ctrl+Space` | my details, fill every field they fit, the one this field asks for |
+| PDF `Shift+T`, `Ctrl+Up`, `Ctrl+Down` | text style, text larger, smaller |
+| PDF drag, corner, arrows | move, resize, nudge; `Delete` removes; a click on a text edits it |
+| PDF `Ctrl+S`, `Ctrl+Shift+S` | save a copy (`name (filled).pdf`), save the form locked (flattened) |
 | PDF `/`, `Ctrl+F` | find: `Enter` next, `Shift+Enter` previous, `Esc` closes |
 | PDF `Shift` and drag, `Ctrl+C` | choose text, copy it |
-| PDF `E` | fill in the form: click or `Tab`, then `Enter` or `Space` |
 | PDF `P` | pages view |
 | Pages: arrows, `R`, `Shift+R` | choose, turn right, turn left |
 | Pages: `Delete`, `Shift` and arrows | remove, move earlier or later |
@@ -209,6 +262,7 @@ looked for only when it is needed:
 | HEIC, HEIF, AVIF | `libheif` | `libheif-examples` | `libheif-tools` |
 | camera RAW (small previews) | `libraw` | `libraw-bin` | `libraw-progs` |
 | printing | `cups` | `cups-client` | `cups` |
+| fonts put into filled PDFs | `ttf-liberation` | `fonts-liberation` | `liberation-fonts-ttf` |
 
 ## Command line
 
@@ -236,10 +290,14 @@ sh tests/xvfb.sh target/release/nirueditview   # end to end in a private Xvfb (n
 
 ## Files
 
-- `~/.local/share/nirueditview/signature.png`: your signature (mode 600).
+- `~/.local/share/nirueditview/signature.png` and `initials.png`: your
+  signature and initials (mode 600).
+- `~/.config/nirueditview/details.toml`: my details (mode 600, in a 700
+  folder); only on this computer.
 - `~/.cache/thumbnails/large/`: thumbnails, shared with other programs.
 - `~/.local/state/nirueditview/recent.tsv`: recent files and the page each
-  PDF was left on; `watermark.txt`: the last watermark text.
+  PDF was left on; `watermark.txt`: the last watermark text; `fill.txt`:
+  the text style and date format used last.
 - `$XDG_RUNTIME_DIR/nirueditview/`: working copies while a PDF is annotated
   or unlocked (private to you, removed when it closes).
 

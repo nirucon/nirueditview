@@ -56,6 +56,8 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
+    /// The form's fields (and whether it is XFA), read with the rest.
+    pub form: crate::forms::Form,
     pub annots: Vec<Annot>,
     pub links: Vec<Link>,
     pub outline: Vec<Entry>,
@@ -272,6 +274,7 @@ pub fn from_doc(doc: &Document, pages: &[Page]) -> Result<Model, String> {
             }
         }
     }
+    m.form = crate::forms::read_doc(doc, pages);
     if let Ok(toc) = doc.get_toc() {
         m.outline = toc
             .toc

@@ -59,6 +59,10 @@ impl App {
             }
             self.cv.unclip();
         }
+        if matches!(self.doc, Doc::Pdf(_)) && !self.gallery && !self.pages_view {
+            self.draw_suggestion();
+            self.draw_fill_bar();
+        }
         if self.bar_h() > 0 {
             self.draw_bars();
         } else if let Some((m, _, err)) = self.message.clone() {
@@ -74,6 +78,9 @@ impl App {
         }
         if self.info {
             self.draw_info();
+        }
+        if self.menu.is_some() {
+            self.draw_menu();
         }
         if self.pad.is_some() {
             self.draw_pad();
@@ -296,63 +303,14 @@ impl App {
                 .collect();
             let sel = d.sel;
             for (k, s) in stamps {
-                self.draw_stamp(&s, x, y, sel == Some(k));
+                self.draw_stamp(Some(k), &s, x, y, sel == Some(k));
             }
             if let Some(pl) = &self.placing {
                 if pl.stamp.page == i {
                     let s = pl.stamp.clone();
-                    self.draw_stamp(&s, x, y, true);
+                    self.draw_stamp(None, &s, x, y, true);
                 }
             }
-        }
-    }
-
-    fn draw_stamp(&mut self, s: &pdf::Stamp, px: f64, py: f64, selected: bool) {
-        let z = self.zoom;
-        let r = Rect::new(
-            (px + s.u * z).round() as i32,
-            (py + s.v * z).round() as i32,
-            (s.w * z).round().max(1.0) as i32,
-            (s.h * z).round().max(1.0) as i32,
-        );
-        match &s.kind {
-            pdf::Kind::Picture { w, h, rgba } => {
-                let (iw, ih) = (*w as usize, *h as usize);
-                for y in 0..r.h {
-                    let sy = ((y as f64 + 0.5) * ih as f64 / r.h as f64) as usize;
-                    let sy = sy.min(ih - 1);
-                    for x in 0..r.w {
-                        let sx = (((x as f64 + 0.5) * iw as f64 / r.w as f64) as usize).min(iw - 1);
-                        let i = (sy * iw + sx) * 4;
-                        let a = rgba[i + 3];
-                        if a > 0 {
-                            let c = ((rgba[i] as u32) << 16)
-                                | ((rgba[i + 1] as u32) << 8)
-                                | rgba[i + 2] as u32;
-                            self.cv.put(r.x + x, r.y + y, c, a as f32 / 255.0);
-                        }
-                    }
-                }
-            }
-            pdf::Kind::Text { text, size } => {
-                let px_size = (*size * z) as f32;
-                if px_size >= 3.0 {
-                    let fs = self.sans.size(px_size);
-                    let top =
-                        (py + s.v * z + pdf::TEXT_BASELINE * size * z).round() as i32 - fs.ascent;
-                    let c = ((s.color[0] * 255.0) as u32) << 16
-                        | ((s.color[1] * 255.0) as u32) << 8
-                        | (s.color[2] * 255.0) as u32;
-                    let text = text.clone();
-                    self.sans.draw(&mut self.cv, r.x, top, &text, fs, c);
-                }
-            }
-        }
-        if selected {
-            let a = self.pal.mark();
-            self.cv.dashed(r.inset(-2), a, 3);
-            self.cv
-                .fill(Rect::new(r.x + r.w - 3, r.y + r.h - 3, 7, 7), a);
         }
     }
 
@@ -573,15 +531,20 @@ impl App {
         if let Some(a) = &self.adjust {
             return a.label();
         }
+        if matches!(self.doc, Doc::Pdf(_)) && !self.pages_view {
+            let sel = self.pdf().is_some_and(|d| d.sel.is_some());
+            if self.edit.is_some() || matches!(self.tool, Tool::Mark(_)) || (self.form && !sel) {
+                if let Some(h) = self.fill_hint() {
+                    return h;
+                }
+            }
+        }
         match &self.doc {
             Doc::Pdf(_) if self.pages_view => {
                 "Arrows choose   R Shift+R turn   Delete removes   Shift+arrows move   M add a PDF   E save pages apart   Ctrl+S save   Esc back".into()
             }
-            Doc::Pdf(_) if self.form => {
-                "Click a field or Tab to it   Enter or Space fills it in   Ctrl+S saves a filled copy   E or Esc done".into()
-            }
             Doc::Pdf(d) if d.sel.is_some() => {
-                "Drag moves   corner resizes   arrows nudge   Delete removes   Ctrl+S saves a signed copy".into()
+                "Click a text to change it   drag moves   corner resizes   arrows nudge   Delete removes   Ctrl+E every page   Ctrl+Z undoes   Ctrl+S saves".into()
             }
             Doc::Pdf(_) if self.tool != Tool::None => {
                 let colour = if self.tool.annotates() {
@@ -596,8 +559,9 @@ impl App {
                 d.redactions.len(),
                 if d.redactions.len() == 1 { "" } else { "s" }
             ),
+            Doc::Pdf(d) if d.xfa => "An XFA form (not fillable here)   E type on the page instead   S sign   ? help".into(),
             Doc::Pdf(d) if d.info.form => "E fill in the form   S sign   H highlight   N note   Ctrl+F find   M tools   Ctrl+S save a copy   ? help".into(),
-            Doc::Pdf(_) => "S sign   H highlight   N note   A notes   B outline   Ctrl+F find   M tools   Ctrl+S save a copy   ? help".into(),
+            Doc::Pdf(_) => "E fill in (click and type)   S sign   H highlight   N note   B outline   Ctrl+F find   M tools   ? help".into(),
             Doc::Pic(_) if self.tool != Tool::None => {
                 format!("{}   ink {}   line {} px   Esc done", self.tool.label(), INKS[self.ink].1, self.width)
             }

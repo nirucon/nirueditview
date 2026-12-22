@@ -116,11 +116,25 @@ pub struct PdfDoc {
     pub temps: Vec<PathBuf>,
     /// The page to show once the zoom is known (where it was left).
     pub goto: Option<usize>,
+    /// The form is XFA (Adobe's own kind): its fields are not filled here.
+    pub xfa: bool,
+    /// What was put in before each filling step, to undo; and to redo.
+    pub fill_undo: Vec<crate::fill::Snap>,
+    pub fill_redo: Vec<crate::fill::Snap>,
+    /// What undo took back, to redo in order.
+    pub redo_acts: Vec<PdfAct>,
+    /// Lines and boxes found on a page (asked for when it is clicked).
+    pub targets: HashMap<usize, Vec<crate::detect::Target>>,
+    pub targets_asked: std::collections::HashSet<usize>,
+    /// A text just started (stamp, page, u, v) waiting for its page's
+    /// lines and boxes, to snap onto them.
+    pub pending_snap: Option<(usize, usize, f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfAct {
-    Stamp,
+    /// Something filled in, put on, moved or removed (a snapshot).
+    Fill,
     Annot,
     Redact,
 }
@@ -165,6 +179,13 @@ impl PdfDoc {
             password: None,
             temps: Vec::new(),
             goto: None,
+            xfa: false,
+            fill_undo: Vec::new(),
+            fill_redo: Vec::new(),
+            redo_acts: Vec::new(),
+            targets: HashMap::new(),
+            targets_asked: Default::default(),
+            pending_snap: None,
         };
         d.relayout();
         d
@@ -235,8 +256,19 @@ impl PdfDoc {
             || !self.redactions.is_empty()
     }
 
+    /// A new step: what was undone cannot be redone any more.
+    pub fn clear_redo(&mut self) {
+        self.fill_redo.clear();
+        self.redo_acts.clear();
+        self.redo.clear();
+    }
+
     /// Forget what was added, filled in, moved, annotated and marked.
     pub fn discard(&mut self) {
+        self.fill_undo.clear();
+        self.fill_redo.clear();
+        self.redo_acts.clear();
+        self.pending_snap = None;
         self.stamps.clear();
         self.sel = None;
         self.fields = None;
@@ -305,6 +337,8 @@ pub enum Tool {
     Draw,
     /// PDF: drag a box over what is removed when saved.
     Redact,
+    /// PDF: a click puts a tick, a cross or a dot (into the box there).
+    Mark(pdf::Mark),
 }
 
 impl Tool {
@@ -324,6 +358,7 @@ impl Tool {
             Tool::Note => "note: click where it goes",
             Tool::Draw => "draw: freehand ink on the page",
             Tool::Redact => "redact: drag a box over what goes; Ctrl+S removes it for real",
+            Tool::Mark(_) => "marks: click a box to tick it",
         }
     }
 
@@ -418,12 +453,13 @@ pub enum Ask {
     PicText {
         at: (f64, f64),
     },
-    PdfText,
     Overwrite,
     Trash,
     Unsaved(After),
-    /// Fill in form field `n`.
-    Field(usize),
+    /// A value of my details (its key).
+    Detail(&'static str),
+    /// A picture to put on a PDF page.
+    Picture,
     /// A format and quality to save a picture as.
     SaveAs,
     /// A PDF whose pages go at the end.
@@ -658,7 +694,30 @@ pub struct App {
     pub text_sel: Option<TextSel>,
     /// Filling in the PDF's form (E).
     pub form: bool,
-    pub field_sel: Option<usize>,
+    /// Typing into a field or a text on the page.
+    pub edit: Option<crate::fill::Edit>,
+    /// A small menu (choices, date formats, style, my details, save).
+    pub menu: Option<crate::fill::Menu>,
+    /// How new text looks, and the date format chosen.
+    pub style: crate::fill::Style,
+    pub date_fmt: usize,
+    /// My details (read when first wanted; kept only on this computer).
+    pub my_details: Option<crate::details::Details>,
+    /// The fonts of the faces, for the window.
+    pub faces: HashMap<crate::fonts::Face, Option<Text>>,
+    /// Where the fill bar's buttons and the suggestion chip were drawn.
+    pub bar_hits: Vec<(Rect, crate::fill::Btn)>,
+    pub suggest_hit: Option<Rect>,
+    /// The pad draws initials (else the signature).
+    pub pad_initials: bool,
+    /// The keysym as typed (AltGr included), for text.
+    pub typed: u32,
+    /// What a drag of a stamp started from (kept as a step if it moved).
+    pub drag_snap: Option<(crate::fill::Snap, f64, f64, f64)>,
+    /// Arrows are moving the stamp chosen (one undo step for them all).
+    pub nudging: bool,
+    /// A pending dead key (´ ` ¨ ^ ~).
+    pub dead: Option<u32>,
     /// The pages view of a PDF (P).
     pub pages_view: bool,
     pub page_sel: usize,
@@ -758,7 +817,19 @@ impl App {
             find: None,
             text_sel: None,
             form: false,
-            field_sel: None,
+            edit: None,
+            menu: None,
+            style: crate::state::load_style(),
+            date_fmt: crate::state::load_date_format(),
+            my_details: None,
+            faces: HashMap::new(),
+            bar_hits: Vec::new(),
+            suggest_hit: None,
+            pad_initials: false,
+            typed: 0,
+            drag_snap: None,
+            nudging: false,
+            dead: None,
             pages_view: false,
             page_sel: 0,
             strip_scroll: 0,
@@ -848,7 +919,8 @@ impl App {
         self.find = None;
         self.text_sel = None;
         self.form = false;
-        self.field_sel = None;
+        self.edit = None;
+        self.menu = None;
         self.pages_view = false;
         self.adjust = None;
         self.scaled = None;
@@ -1047,7 +1119,8 @@ impl App {
     pub fn view(&self) -> Rect {
         let v = self.full_view();
         let s = self.side_w();
-        Rect::new(v.x + s, v.y, (v.w - s).max(1), v.h)
+        let b = self.fill_bar_h();
+        Rect::new(v.x + s, v.y + b, (v.w - s).max(1), (v.h - b).max(1))
     }
 
     /// The window between the bars, a side panel included.
@@ -1255,7 +1328,11 @@ impl App {
                 if let Doc::Pdf(d) = &mut self.doc {
                     if d.is_mine(&path) && d.gen == gen {
                         match r {
-                            Ok(m) => d.model = Some(m),
+                            Ok(mut m) => {
+                                let form = std::mem::take(&mut m.form);
+                                d.model = Some(m);
+                                self.form_read(form);
+                            }
                             Err(_) => d.model = Some(pdfmodel::Model::default()),
                         }
                     }
@@ -1278,6 +1355,7 @@ impl App {
                 };
                 self.strip_done(path, page, r);
             }
+            Done::Detect(path, page, gen, r) => self.targets_done(path, page, gen, r),
             Done::Words(path, r) => {
                 self.words_done(path, r);
                 if std::mem::take(&mut self.pending_markup) {
@@ -1442,7 +1520,25 @@ impl App {
                 }
                 _ => {}
             },
-            Drag::Move { .. } | Drag::Resize { .. } => self.dirty = true,
+            Drag::Move { idx, .. } | Drag::Resize { idx } => {
+                // A step to undo when it moved; a click on a text edits it.
+                if let Some((snap, u, v, w)) = self.drag_snap.take() {
+                    let now = self
+                        .pdf()
+                        .and_then(|d| d.stamps.get(idx))
+                        .map(|s| (s.u, s.v, s.w));
+                    let moved = now.is_some_and(|n| {
+                        (n.0 - u).abs() > 0.01 || (n.1 - v).abs() > 0.01 || (n.2 - w).abs() > 0.01
+                    });
+                    if moved {
+                        self.push_snap(snap);
+                    } else if matches!(self.drag_kind_text(idx), Some(true)) {
+                        let (x, y) = self.mouse;
+                        self.edit_click(idx, x, y);
+                    }
+                }
+                self.dirty = true;
+            }
             Drag::Press { x, y, .. } => self.click(x, y),
             _ => {}
         }
@@ -1459,10 +1555,16 @@ impl App {
                 && (ly - y).abs() < 6
         });
         self.last_click = Some((now, x, y));
-        if double {
+        if double && !self.form {
             self.last_click = None;
             self.win.toggle_fullscreen();
             return;
+        }
+        if self.form && self.tool == Tool::None {
+            if let Some((page, u, v)) = self.pdf().and_then(|d| self.page_at(d, x, y)) {
+                self.type_at(page, u, v);
+                return;
+            }
         }
         if matches!(self.doc, Doc::Pdf(_)) && self.tool == Tool::None {
             if self.follow_link(x, y) {
@@ -1819,32 +1921,70 @@ impl App {
 
     // ------------------------------------------------------------ PDF
 
-    fn signature_path() -> PathBuf {
+    fn data_file(name: &str) -> PathBuf {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| files::home().join(".local/share"))
-            .join("nirueditview/signature.png")
+            .join("nirueditview")
+            .join(name)
     }
 
-    fn start_signature(&mut self, fresh: bool) {
+    pub fn signature_path() -> PathBuf {
+        Self::data_file("signature.png")
+    }
+
+    pub fn initials_path() -> PathBuf {
+        Self::data_file("initials.png")
+    }
+
+    /// The saved signature (or initials) to put down, or the pad to draw
+    /// one (`fresh`, or none saved yet).
+    pub fn start_pad(&mut self, initials: bool, fresh: bool) {
         if !matches!(self.doc, Doc::Pdf(_)) {
             return;
         }
+        self.stop_edit(false);
+        self.start_filling();
+        let path = if initials {
+            Self::initials_path()
+        } else {
+            Self::signature_path()
+        };
         if !fresh {
-            if let Ok(img) = image::open(Self::signature_path()) {
-                self.place_picture(img.into_rgba8());
+            if let Ok(img) = image::open(&path) {
+                let role = if initials {
+                    pdf::Role::Initials
+                } else {
+                    pdf::Role::Signature
+                };
+                self.place_picture(img.into_rgba8(), role);
                 return;
             }
         }
+        self.pad_initials = initials;
         self.pad = Some(Vec::new());
         self.dirty = true;
     }
 
-    fn place_picture(&mut self, img: RgbaImage) {
+    fn place_picture(&mut self, img: RgbaImage, role: pdf::Role) {
         let (w, h) = img.dimensions();
-        let pw = 160.0;
-        let ph = pw * h as f64 / w.max(1) as f64;
+        // Initials are small; a signature about as long as a signing line.
+        let pw = match role {
+            pdf::Role::Initials => 44.0,
+            _ => 150.0,
+        };
+        let mut ph = pw * h as f64 / w.max(1) as f64;
+        let mut pw = pw;
+        let most = if role == pdf::Role::Initials {
+            26.0
+        } else {
+            52.0
+        };
+        if ph > most {
+            pw *= most / ph;
+            ph = most;
+        }
         self.placing = Some(Placing {
             stamp: pdf::Stamp {
                 page: 0,
@@ -1856,45 +1996,31 @@ impl App {
                     w,
                     h,
                     rgba: Arc::new(img.into_raw()),
+                    role,
                 },
                 color: [0.0; 3],
             },
         });
-        self.flash("Click where it goes; drag the corner to resize", false);
-        self.follow(self.mouse.0, self.mouse.1);
-    }
-
-    fn place_text(&mut self, text: String, size: f64) {
-        let w = pdf::helvetica_width(&text, size);
-        // Text on a document is black, or blue ink when that is chosen.
-        let color = if INKS[self.ink].1 == "blue" {
-            [0.18, 0.44, 0.87]
+        let m = if role == pdf::Role::Initials {
+            "Click where your initials go; then Ctrl+E puts them on every page"
         } else {
-            [0.0, 0.0, 0.0]
+            "Click where it goes (it settles on a line under the pointer); drag the corner to resize"
         };
-        self.placing = Some(Placing {
-            stamp: pdf::Stamp {
-                page: 0,
-                u: 0.0,
-                v: 0.0,
-                w,
-                h: size * pdf::TEXT_HEIGHT,
-                kind: pdf::Kind::Text { text, size },
-                color,
-            },
-        });
-        self.flash("Click where it goes", false);
-        self.follow(self.mouse.0, self.mouse.1);
+        self.flash(m, false);
+        self.follow_pointer(self.mouse.0, self.mouse.1);
     }
 
-    /// Move the stamp being placed under the pointer.
-    fn follow(&mut self, x: i32, y: i32) {
+    /// Move the stamp being placed under the pointer (onto the line or
+    /// into the box there).
+    pub fn follow_pointer(&mut self, x: i32, y: i32) {
         let Doc::Pdf(d) = &self.doc else { return };
         let hit = self.page_at(d, x, y);
         if let (Some(pl), Some((page, u, v))) = (self.placing.as_mut(), hit) {
             pl.stamp.page = page;
             pl.stamp.u = u - pl.stamp.w / 2.0;
             pl.stamp.v = v - pl.stamp.h / 2.0;
+            self.want_targets(page);
+            self.snap_placing();
         }
         self.dirty = true;
     }
@@ -1928,7 +2054,7 @@ impl App {
         let h = ((maxy - miny + 2.0 * pad) * scale).ceil().max(4.0) as u32;
         let mut img = RgbaImage::new(w, h);
         for s in &strokes {
-            let line: Vec<(f64, f64)> = s
+            let line: Vec<(f64, f64)> = smooth(s)
                 .iter()
                 .map(|p| ((p.0 - minx + pad) * scale, (p.1 - miny + pad) * scale))
                 .collect();
@@ -1936,7 +2062,12 @@ impl App {
                 ink_stroke(&mut img, &line, [20, 24, 60], 2.6 * scale);
             }
         }
-        let path = Self::signature_path();
+        let initials = self.pad_initials;
+        let path = if initials {
+            Self::initials_path()
+        } else {
+            Self::signature_path()
+        };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -1944,7 +2075,12 @@ impl App {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        self.place_picture(img);
+        let role = if initials {
+            pdf::Role::Initials
+        } else {
+            pdf::Role::Signature
+        };
+        self.place_picture(img, role);
     }
 
     /// A dropped picture as the signature: a white ground turns transparent.
@@ -1960,13 +2096,26 @@ impl App {
                         px.0[3] = ((a as u32 * keep.min(255)) / 255) as u8;
                     }
                 }
-                let path = Self::signature_path();
+                let initials = self.pad_initials;
+                let path = if initials {
+                    Self::initials_path()
+                } else {
+                    Self::signature_path()
+                };
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                let _ = picture::save(&img, &path);
+                if picture::save(&img, &path).is_ok() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
                 self.pad = None;
-                self.place_picture(img);
+                let role = if initials {
+                    pdf::Role::Initials
+                } else {
+                    pdf::Role::Signature
+                };
+                self.place_picture(img, role);
             }
             Err(e) => self.flash(&format!("Not a picture: {e}"), true),
         }
@@ -2180,6 +2329,7 @@ impl App {
             }
             Event::KeyPress(e) => {
                 let sym = crate::x::keysym(x, e.detail, e.state);
+                self.typed = x.keysym(e.detail, e.state);
                 self.key(sym, e.state);
             }
             Event::ButtonPress(e) => self.press(*e),
@@ -2226,9 +2376,20 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            let picking = self
+                .prompt
+                .as_ref()
+                .is_some_and(|q| matches!(q.ask, Ask::Picture));
             if self.pad.is_some() && picture::is_picture(p) {
                 let p = p.clone();
                 self.signature_from(&p);
+            } else if (picking || self.form)
+                && picture::is_picture(p)
+                && matches!(self.doc, Doc::Pdf(_))
+            {
+                self.prompt = None;
+                let p = p.clone();
+                self.picture_from(&p);
             } else if self.pages_view && picture::is_pdf(p) {
                 for p in paths.clone() {
                     self.merge(&p);
@@ -2269,6 +2430,12 @@ impl App {
                 keys::ESCAPE => self.pad = None,
                 _ => {}
             }
+            return;
+        }
+        if self.menu.is_some() && self.menu_key(sym) {
+            return;
+        }
+        if self.edit.is_some() && self.edit_key(sym, ctrl, shift) {
             return;
         }
         if self.help && sym != 0x3f && sym != keys::F1 {
@@ -2349,14 +2516,25 @@ impl App {
                 return;
             }
         }
-        if self.form && self.form_key(sym, shift) {
-            return;
+        if matches!(self.doc, Doc::Pdf(_)) && self.field_count() > 0 && !self.pages_view {
+            let tab = matches!(sym, crate::fill::TAB | crate::fill::ISO_LEFT_TAB);
+            if tab || (ctrl && matches!(sym, keys::RETURN | keys::KP_ENTER)) {
+                if tab {
+                    self.tab(shift || sym == crate::fill::ISO_LEFT_TAB, false);
+                } else {
+                    self.tab(false, true);
+                }
+                return;
+            }
         }
         let is_pdf = matches!(self.doc, Doc::Pdf(_));
         let is_pic = matches!(self.doc, Doc::Pic(_));
-        if matches!(sym, keys::RIGHT | keys::LEFT | keys::UP | keys::DOWN) && self.nudge(sym, shift)
-        {
-            return;
+        if matches!(sym, keys::RIGHT | keys::LEFT | keys::UP | keys::DOWN) {
+            if self.nudge(sym, shift) {
+                return;
+            }
+        } else {
+            self.nudging = false;
         }
         let ev = crate::keymap::event(sym, ctrl, shift);
         let map = if is_pdf {
@@ -2469,7 +2647,11 @@ impl App {
                     self.info = false;
                 } else if let Doc::Pdf(d) = &mut self.doc {
                     if d.sel.take().is_none() {
-                        self.leave_or_quit();
+                        if self.form {
+                            self.toggle_form();
+                        } else {
+                            self.leave_or_quit();
+                        }
                     }
                 } else {
                     self.leave_or_quit();
@@ -2499,23 +2681,60 @@ impl App {
             }
             Act::Gallery => self.toggle_gallery(),
             Act::Slides if is_pic || sym == 0xffc2 => self.toggle_slides(),
-            Act::Sign if is_pdf => self.start_signature(false),
-            Act::NewSign if is_pdf => self.start_signature(true),
-            Act::PdfText if is_pdf => self.ask(Ask::PdfText, "Text to put on the page:"),
-            Act::Date if is_pdf => self.place_text(today(), 11.0),
-            Act::Cross if is_pdf => self.place_text("X".into(), 14.0),
+            Act::Sign if is_pdf => self.start_pad(false, false),
+            Act::NewSign if is_pdf => self.start_pad(false, true),
+            Act::Initials if is_pdf => self.start_pad(true, false),
+            Act::PdfText if is_pdf => {
+                self.start_filling();
+                self.tool = Tool::None;
+                self.flash("Click where the text goes and type", false);
+            }
+            Act::Date if is_pdf => self.put_date(self.date_fmt),
+            Act::Cross if is_pdf => {
+                use crate::pdf::Mark;
+                self.start_filling();
+                let next = match self.tool {
+                    Tool::Mark(Mark::Check) => Tool::Mark(Mark::Cross),
+                    Tool::Mark(Mark::Cross) => Tool::Mark(Mark::Dot),
+                    Tool::Mark(Mark::Dot) => Tool::None,
+                    _ => Tool::Mark(Mark::Check),
+                };
+                self.tool = next;
+                if let Tool::Mark(m) = next {
+                    let s = m.symbol();
+                    self.flash(&format!("{s}: click a box to tick it (again clears it), or anywhere; X next mark"), false);
+                }
+            }
+            Act::Details if is_pdf => {
+                self.start_filling();
+                let (x, y) = self.mouse;
+                self.open_details(x, y);
+            }
+            Act::FillDetails if is_pdf => self.fill_from_details(),
+            Act::EveryPage if is_pdf => self.every_page(),
+            Act::Picture if is_pdf => self.bar_press(crate::fill::Btn::Picture, 0, 0),
+            Act::Style if is_pdf => {
+                self.start_filling();
+                let (x, y) = self.mouse;
+                self.open_style(x, y);
+            }
+            Act::SaveLocked if is_pdf => {
+                if !self.save_filled(true) {
+                    self.flash("Nothing filled in yet", false);
+                }
+            }
             Act::Sort => self.resort(),
             Act::Delete => {
-                let removed = if let Doc::Pdf(d) = &mut self.doc {
-                    d.sel
-                        .take()
-                        .map(|i| {
+                let sel = self.pdf().and_then(|d| d.sel);
+                let removed = if let Some(i) = sel {
+                    self.checkpoint();
+                    if let Doc::Pdf(d) = &mut self.doc {
+                        d.sel = None;
+                        if i < d.stamps.len() {
                             d.stamps.remove(i);
-                            if let Some(k) = d.acts.iter().rposition(|a| *a == PdfAct::Stamp) {
-                                d.acts.remove(k);
-                            }
-                        })
-                        .is_some()
+                        }
+                    }
+                    true
                 } else {
                     false
                 };
@@ -2611,6 +2830,13 @@ impl App {
             return false;
         };
         let Some(i) = d.sel else { return false };
+        if d.acts.last() != Some(&PdfAct::Fill) || !self.nudging {
+            self.checkpoint();
+        }
+        self.nudging = true;
+        let Doc::Pdf(d) = &mut self.doc else {
+            return false;
+        };
         let step = if shift { 10.0 } else { 1.0 };
         let s = &mut d.stamps[i];
         match sym {
@@ -2699,7 +2925,7 @@ impl App {
                 self.prompt = Some(p);
             }
             _ => {
-                if let Some(c) = keysym_char(sym) {
+                if let Some(c) = keysym_char(self.typed).or_else(|| keysym_char(sym)) {
                     p.text.push(c);
                 }
                 self.prompt = Some(p);
@@ -2757,8 +2983,8 @@ impl App {
                 );
                 self.edit(|_| Some(img));
             }
-            Ask::PdfText if !text.is_empty() => self.place_text(text, 11.0),
-            Ask::Field(i) => self.field_submit(i, &p.text),
+            Ask::Detail(key) => self.detail_submit(key, &text),
+            Ask::Picture if !text.is_empty() => self.picture_from(Path::new(&text)),
             Ask::SaveAs => self.save_as(&text),
             Ask::Merge if !text.is_empty() => self.merge(Path::new(&text)),
             Ask::Extract if !text.is_empty() => self.extract(&text),
@@ -2941,6 +3167,18 @@ impl App {
             1 => {}
             _ => return,
         }
+        if self.menu.is_some() && self.menu_click(x, y) {
+            return;
+        }
+        if self.bar_click(x, y) {
+            return;
+        }
+        if let Some(r) = self.suggest_hit {
+            if r.contains(x, y) && self.edit.is_some() {
+                self.fill_suggestion();
+                return;
+            }
+        }
         if self.panel_click(x, y) {
             return;
         }
@@ -2971,16 +3209,21 @@ impl App {
             self.pages_click(x, y);
             return;
         }
-        if self.form && self.form_click(x, y) {
+        if self.placing.is_some() {
+            self.follow_pointer(x, y);
+            if matches!(self.doc, Doc::Pdf(_)) {
+                self.put_down();
+            }
             return;
         }
-        if let Some(pl) = self.placing.take() {
-            if let Doc::Pdf(d) = &mut self.doc {
-                d.stamps.push(pl.stamp);
-                d.acts.push(PdfAct::Stamp);
-                d.sel = Some(d.stamps.len() - 1);
-                self.flash("Drag to move, the corner to resize, Delete removes; Ctrl+S saves a signed copy", false);
-            }
+        if let (Tool::Mark(m), Some(at)) =
+            (self.tool, self.pdf().and_then(|d| self.page_at(d, x, y)))
+        {
+            self.place_mark(at.0, at.1, at.2, m);
+            return;
+        }
+        let on_stamp = self.pdf().and_then(|d| self.stamp_at(d, x, y));
+        if on_stamp.is_none() && self.tool == Tool::None && self.field_click(x, y) {
             return;
         }
         if matches!(self.doc, Doc::Pdf(_)) && self.tool != Tool::None && self.pdf_press(x, y) {
@@ -3009,13 +3252,34 @@ impl App {
                     }
                 }
                 self.text_sel = None;
+                // Typing in this text: the click moves the cursor.
+                let editing = match (hit, self.edit.as_ref().map(|e| e.on)) {
+                    (Some((i, false)), Some(crate::fill::Target2::Stamp(k))) => i == k,
+                    _ => false,
+                };
+                if editing {
+                    if let Some((i, _)) = hit {
+                        self.edit_click(i, x, y);
+                    }
+                    return;
+                }
+                if hit.is_some() || !self.form {
+                    self.stop_edit(false);
+                }
+                let snap = self.pdf().map(|d| crate::fill::Snap {
+                    stamps: d.stamps.clone(),
+                    fields: d.fields.clone(),
+                });
                 let Doc::Pdf(d) = &mut self.doc else { return };
                 if let Some((i, corner)) = hit {
                     d.sel = Some(i);
+                    let s = &d.stamps[i];
+                    if let Some(snap) = snap {
+                        self.drag_snap = Some((snap, s.u, s.v, s.w));
+                    }
                     if corner {
                         self.drag = Drag::Resize { idx: i };
                     } else if let Some((_, u, v)) = at {
-                        let s = &d.stamps[i];
                         self.drag = Drag::Move {
                             idx: i,
                             du: u - s.u,
@@ -3052,8 +3316,12 @@ impl App {
     fn motion(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
         if self.placing.is_some() {
-            self.follow(x, y);
+            self.follow_pointer(x, y);
             return;
+        }
+        if matches!(self.drag, Drag::None) && (self.form || self.menu.is_some()) {
+            // Buttons and the place under the pointer light up.
+            self.dirty = true;
         }
         if matches!(self.drag, Drag::PdfLine { .. } | Drag::PdfRect { .. }) {
             self.pdf_motion(x, y);
@@ -3156,17 +3424,28 @@ impl App {
                 };
                 if let (Doc::Pdf(d), Some((_, u, v))) = (&mut self.doc, hit) {
                     let s = &mut d.stamps[idx];
-                    let w = (u - s.u).max(8.0);
+                    let w = (u - s.u).max(6.0);
                     match &mut s.kind {
                         pdf::Kind::Picture { w: iw, h: ih, .. } => {
                             s.w = w;
                             s.h = w * *ih as f64 / (*iw).max(1) as f64;
                         }
-                        pdf::Kind::Text { text, size } => {
-                            let h = (v - s.v).max(6.0);
-                            *size = (h / pdf::TEXT_HEIGHT).clamp(4.0, 96.0);
-                            s.h = *size * pdf::TEXT_HEIGHT;
-                            s.w = pdf::helvetica_width(text, *size);
+                        pdf::Kind::Mark(_) => {
+                            let side = w.max(v - s.v).clamp(4.0, 120.0);
+                            s.w = side;
+                            s.h = side;
+                        }
+                        pdf::Kind::Text(t) => {
+                            // The height sets the size (a line's, or all lines').
+                            let lines = t.lines().len().max(1) as f64;
+                            let h = (v - s.v).max(5.0);
+                            let k = if t.cells.is_empty() {
+                                h / (lines * pdf::TEXT_HEIGHT * t.size)
+                            } else {
+                                1.0 + (h - s.h) / s.h.max(1.0)
+                            };
+                            t.size = (t.size * k).clamp(4.0, 96.0);
+                            s.refit();
                         }
                     }
                 }
@@ -3255,24 +3534,33 @@ fn ink_stroke(img: &mut RgbaImage, line: &[(f64, f64)], rgb: [u8; 3], width: f64
     }
 }
 
+/// A drawn line, its jitter taken out (a pen or a finger shakes): each
+/// point the mean of its neighbours, the ends kept.
+fn smooth(line: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if line.len() < 4 {
+        return line.to_vec();
+    }
+    let mut out = Vec::with_capacity(line.len());
+    for i in 0..line.len() {
+        if i == 0 || i + 1 == line.len() {
+            out.push(line[i]);
+            continue;
+        }
+        let a = i.saturating_sub(2);
+        let b = (i + 2).min(line.len() - 1);
+        let n = (b - a + 1) as f64;
+        let (sx, sy) = line[a..=b]
+            .iter()
+            .fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
+        out.push((sx / n, sy / n));
+    }
+    out
+}
+
 pub fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
-}
-
-pub fn today() -> String {
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        format!(
-            "{:04}-{:02}-{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday
-        )
-    }
 }
 
 /// The character a keysym types (Latin-1 and Unicode keysyms).

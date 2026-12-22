@@ -105,6 +105,77 @@ pub fn save_watermark(text: &str) -> std::io::Result<()> {
     std::fs::write(f, text.trim())
 }
 
+fn style_file() -> PathBuf {
+    file().with_file_name("fill.txt")
+}
+
+fn read_fill() -> Vec<String> {
+    std::fs::read_to_string(style_file())
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+fn write_fill(style: &crate::fill::Style, date: usize) {
+    let f = style_file();
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let align = match style.align {
+        crate::pdf::Align::Left => "left",
+        crate::pdf::Align::Center => "center",
+        crate::pdf::Align::Right => "right",
+    };
+    let text = format!(
+        "{} {} {} {} {}\n",
+        style.face.key(),
+        style.size,
+        if style.blue { "blue" } else { "black" },
+        align,
+        date
+    );
+    let tmp = f.with_extension("txt.part");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &f);
+    }
+}
+
+/// The text style used last when filling in (face, size, colour, alignment).
+pub fn load_style() -> crate::fill::Style {
+    parse_style(&read_fill())
+}
+
+pub fn parse_style(w: &[String]) -> crate::fill::Style {
+    let mut s = crate::fill::Style::default();
+    if let Some(f) = w.first().and_then(|k| crate::fonts::Face::from_key(k)) {
+        s.face = f;
+    }
+    if let Some(z) = w.get(1).and_then(|z| z.parse::<f64>().ok()) {
+        s.size = z.clamp(4.0, 96.0);
+    }
+    s.blue = w.get(2).is_some_and(|c| c == "blue");
+    s.align = match w.get(3).map(|a| a.as_str()) {
+        Some("center") => crate::pdf::Align::Center,
+        Some("right") => crate::pdf::Align::Right,
+        _ => crate::pdf::Align::Left,
+    };
+    s
+}
+
+pub fn save_style(style: &crate::fill::Style) {
+    write_fill(style, load_date_format());
+}
+
+/// The date format used last (0: 2026-12-22).
+pub fn load_date_format() -> usize {
+    read_fill().get(4).and_then(|d| d.parse().ok()).unwrap_or(0) % crate::fill::DATE_FORMATS
+}
+
+pub fn save_date_format(f: usize) {
+    write_fill(&load_style(), f);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +186,19 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].path, PathBuf::from("/a/b c.pdf"));
         assert_eq!(r[0].page, 2);
+    }
+
+    #[test]
+    fn the_style_is_read_back() {
+        let w: Vec<String> = "serif 12.5 blue center 1"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let s = parse_style(&w);
+        assert_eq!(s.face, crate::fonts::Face::Serif);
+        assert_eq!(s.size, 12.5);
+        assert!(s.blue);
+        assert_eq!(s.align, crate::pdf::Align::Center);
+        assert_eq!(parse_style(&[]), crate::fill::Style::default());
     }
 }

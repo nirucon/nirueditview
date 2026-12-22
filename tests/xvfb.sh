@@ -7,7 +7,9 @@
 # wallpaper; a picture copied and read back by xclip (also one larger
 # than one X request, over INCR); on PDFs find, select and copy text, the
 # pages view (turn, remove, add a PDF, save, save a range) and filling in
-# a form.
+# a form: fields typed in, Tab order, my details, a filled and a locked
+# copy, an encrypted form; a flat form and a scanned one filled by clicking
+# and typing (snapped onto lines and into boxes), and made fillable.
 # Needs Xvfb, xdotool, xclip, ffmpeg (ffprobe), poppler (pdftoppm, pdfinfo,
 # pdftotext) and python3. Usage: tests/xvfb.sh PATH/TO/nirueditview [SHOTS-DIR]
 # (XVFB_DISPLAY=N picks the display number).
@@ -102,9 +104,9 @@ key Return
 [ -f "$XDG_DATA_HOME/nirueditview/signature.png" ] || fail "the signature was not kept"
 eval "$(python3 "$HERE/geometry.py" page1 "$SB/screen1.ppm")"
 xdotool mousemove "$CX" "$CY"; sleep 0.3; xdotool click 1; sleep 0.3
-# Text, placed lower on the same page.
-key t; type_text "Hello NIRU"; key Return
-xdotool mousemove "$CX" $((CY + 120)); sleep 0.3; xdotool click 1; sleep 0.3
+# Text, typed where it was clicked lower on the same page.
+key t; xdotool mousemove "$CX" $((CY + 120)); sleep 0.3; xdotool click 1; sleep 0.3
+type_text "Hello NIRU"; key Escape
 # The date on page 2 (rotated 90 in the file).
 key Next; sleep 1.5
 grab "$SB/screen2.ppm"
@@ -112,7 +114,8 @@ eval "$(python3 "$HERE/geometry.py" page2 "$SB/screen2.ppm")"
 key d; xdotool mousemove "$C2X" "$C2Y"; sleep 0.3; xdotool click 1; sleep 0.3
 shot stamped
 key ctrl+s
-wait_for 8 test -f "$D/form-signed.pdf" || fail "no signed copy"
+wait_for 8 test -f "$D/form (filled).pdf" || fail "no signed copy"
+mv "$D/form (filled).pdf" "$D/form-signed.pdf"
 cmp -s "$D/form.pdf" "$SB/original.pdf" || fail "the original PDF changed"
 python3 - "$SB/original.pdf" "$D/form-signed.pdf" <<'EOF' || fail "the original bytes are not kept in the copy"
 import sys
@@ -125,6 +128,44 @@ pdftotext "$D/form-signed.pdf" - | grep -q "$(date +%Y-%m-%d)" || fail "the date
 python3 "$HERE/geometry.py" check "$SB/original.pdf" "$D/form-signed.pdf" "$SB" \
   "$REL1X" "$REL1Y" "$REL2X" "$REL2Y" || fail "a stamp is not where it was clicked"
 echo "signature, text and date ok, also on a rotated page"
+stop
+
+# --- PDF: initials on every page, a detail, a picture, the menus --------------
+cp "$SB/original.pdf" "$D/pages2.pdf"
+start "$D/pages2.pdf"
+sleep 1.5
+grab "$SB/screen3.ppm"
+eval "$(python3 "$HERE/geometry.py" page1 "$SB/screen3.ppm")"
+key shift+i; sleep 0.3
+eval "$(python3 "$HERE/geometry.py" pad "$SB/screen3.ppm")"
+xdotool mousemove "$PX" "$PY" mousedown 1
+for i in 1 2 3 4 5 6; do
+  xdotool mousemove $((PX + i * 12)) $((PY + (i % 2) * 20 - 10)); sleep 0.02
+done
+xdotool mouseup 1; sleep 0.2; shot initials-pad
+key Return
+[ "$(stat -c %a "$XDG_DATA_HOME/nirueditview/initials.png")" = 600 ] || fail "the initials are not kept privately"
+xdotool mousemove "$CX" "$CY"; sleep 0.3; xdotool click 1; sleep 0.3
+key ctrl+e; sleep 0.2
+key shift+t; sleep 0.3; shot style-menu; key Escape
+key ctrl+d; sleep 0.3; shot details-menu
+key Down; key Down; key Down; key Down; key Down; key Down
+key e; type_text "0701234567"; key Return
+xdotool mousemove "$CX" $((CY + 150)); sleep 0.3; xdotool click 1; sleep 0.3
+key shift+p; type_text "a10.jpg"; key Return
+xdotool mousemove "$CX" $((CY + 300)); sleep 0.3; xdotool click 1; sleep 0.3
+key d; sleep 0.2; xdotool mousemove $((CX + 200)) $((CY + 150)); sleep 0.3; xdotool click 1; sleep 0.3
+key d; sleep 0.3; shot date-format
+key ctrl+s
+wait_for 8 test -f "$D/pages2 (filled).pdf" || fail "no filled copy with initials"
+out="$D/pages2 (filled).pdf"
+[ "$(pdfimages -f 2 -l 2 -list "$out" | tail -n +3 | wc -l)" -ge 1 ] || fail "the initials are not on page 2"
+pdfimages -f 1 -l 1 -list "$out" | grep -q jpeg || fail "the picture is not a JPEG in the PDF"
+pdftotext "$out" - | grep -q 0701234567 || fail "the phone number from my details is not in the PDF"
+grep -q '^phone = "0701234567"' "$XDG_CONFIG_HOME/nirueditview/details.toml" || fail "the detail was not kept"
+[ "$(stat -c %a "$XDG_CONFIG_HOME/nirueditview/details.toml")" = 600 ] || fail "my details are not private"
+pdftotext "$out" - | grep -q "$(date +%-d) [a-z]* $(date +%Y)" || fail "the date in its second format"
+echo "initials on every page, a detail, a picture, date formats ok"
 stop
 
 # --- pictures: light, straighten, save as, private copy, wallpaper -----------
@@ -258,29 +299,150 @@ stop
 # --- PDF: a form -------------------------------------------------------------
 python3 "$HERE/make-form.py" "$D/apply.pdf"
 cp "$D/apply.pdf" "$SB/apply.pdf"
+# My details, kept privately; they fill the fields that ask for them.
+mkdir -p "$XDG_CONFIG_HOME/nirueditview"
+printf 'name = "Åsa Öberg"\nemail = "asa@example.se"\ncity = "Göteborg"\npersonnummer = "1912121212"\n' \
+  > "$XDG_CONFIG_HOME/nirueditview/details.toml"
 start "$D/apply.pdf"
-sleep 1
-key e; key Tab; key Return; type_text "Ada"; key Return
+sleep 1.5; shot form-open
+# The fields are lit up at once: Tab goes to the first, typing fills it.
+key Tab; type_text "Ada"
 key Tab; key space
-key Tab; key Return; type_text "2"; key Return
+key Tab; key Return; sleep 0.3; shot form-choice; key Down; key Return
+key Tab; sleep 0.3; shot form-suggest
+key Escape
+# Every empty field my details fit, in one go (Ctrl+Z undoes, Ctrl+Y redoes).
+key ctrl+shift+d; sleep 0.3
+key ctrl+z; sleep 0.2; key ctrl+y; sleep 0.2
+key Tab; key Tab; key Tab; key Tab; key Tab; key Tab; key Tab
+type_text "Line one"; key Return; type_text "line two"
 sleep 0.3; shot form
 key ctrl+s
-wait_for 8 test -f "$D/apply-filled.pdf" || fail "no filled copy"
+wait_for 8 test -f "$D/apply (filled).pdf" || fail "no filled copy"
 cmp -s "$D/apply.pdf" "$SB/apply.pdf" || fail "the original form changed"
-python3 - "$SB/apply.pdf" "$D/apply-filled.pdf" <<'EOF' || fail "the values are not in the filled copy"
+python3 - "$SB/apply.pdf" "$D/apply (filled).pdf" <<'PYEOF' || fail "the values are not in the filled copy"
 import re, sys
 a = open(sys.argv[1], 'rb').read(); b = open(sys.argv[2], 'rb').read()
 assert b.startswith(a), "not an incremental update"
 new = b[len(a):]
+def has(v):
+    u16 = b"\xfe\xff" + v.encode("utf-16-be")
+    return v.encode() in new or u16 in new or u16.hex().encode() in new.lower()
 assert re.search(rb"/V\s*\(Ada\)", new), "name"
 assert re.search(rb"/V\s*/Yes", new) and re.search(rb"/AS\s*/Yes", new), "check box"
 assert re.search(rb"/V\s*\(Green\)", new), "colour"
-EOF
+assert has("asa@example.se"), "e-mail from my details"
+assert has("Göteborg"), "city from my details"
+assert has("1912121212"), "personnummer from my details"
+assert has("Line one\nline two") or has("Line one\rline two"), "multi-line"
+PYEOF
 # Poppler draws the values where the fields are.
 pdftoppm -r 40 -singlefile "$SB/apply.pdf" "$SB/f0"
-pdftoppm -r 40 -singlefile "$D/apply-filled.pdf" "$SB/f1"
+pdftoppm -r 40 -singlefile "$D/apply (filled).pdf" "$SB/f1"
 cmp -s "$SB/f0.ppm" "$SB/f1.ppm" && fail "the filled form looks the same"
-echo "form filled in: text, check box, choice ok"
+# Locked: the values become part of the page; every viewer shows them.
+key ctrl+shift+s
+wait_for 8 test -f "$D/apply (filled, locked).pdf" || fail "no locked copy"
+pdftotext "$D/apply (filled, locked).pdf" - > "$SB/locked.txt"
+for v in Ada Göteborg asa@example.se "Line one" "line two"; do
+  grep -q "$v" "$SB/locked.txt" || fail "'$v' is not on the locked page"
+done
+if command -v qpdf >/dev/null; then
+  qpdf --check "$D/apply (filled).pdf" >/dev/null || fail "qpdf: the filled copy"
+  qpdf --check "$D/apply (filled, locked).pdf" >/dev/null || fail "qpdf: the locked copy"
+  qpdf --qdf --object-streams=disable "$D/apply (filled, locked).pdf" "$SB/locked-qdf.pdf"
+  grep -aq "/FT" "$SB/locked-qdf.pdf" && fail "the locked copy still has fields"
+fi
+echo "form filled in: typed, Tab order, choice, my details, undo, filled and locked copies ok"
+stop
+# An encrypted form that allows filling in (no password to open it).
+if command -v qpdf >/dev/null; then
+  qpdf --encrypt "" "owner-pw" 256 --modify=form -- "$SB/apply.pdf" "$D/sealed.pdf"
+  start "$D/sealed.pdf"
+  sleep 1.5
+  key Tab; type_text "Bo"
+  key ctrl+s
+  wait_for 8 test -f "$D/sealed (filled).pdf" || fail "no filled copy of the encrypted form"
+  qpdf --check "$D/sealed (filled).pdf" >/dev/null || fail "qpdf: the encrypted form's copy"
+  qpdf --qdf --object-streams=disable --decrypt "$D/sealed (filled).pdf" "$SB/sealed-qdf.pdf"
+  grep -aq "(Bo)" "$SB/sealed-qdf.pdf" || fail "the value is not in the encrypted form's copy"
+  echo "encrypted form filled in ok"
+  stop
+fi
+
+# --- PDF: a flat form, clicked and typed in -----------------------------------
+python3 "$HERE/make-flat.py" "$D/flat.pdf"
+# PDF NAME: type on the line, in the comb, tick the box, two lines in a box.
+fill_flat() {
+  start "$1"
+  sleep 1.5
+  key e; sleep 0.5
+  grab "$SB/flat.ppm"
+  eval "$(python3 "$HERE/geometry.py" flat "$SB/flat.ppm")"
+  xdotool mousemove "$LINEX" "$LINEY"; sleep 0.3; xdotool click 1; sleep 1.2
+  shot "$2-line"
+  type_text "Nils Nilsson"; key Escape
+  xdotool mousemove "$COMBX" "$COMBY"; sleep 0.3; xdotool click 1; sleep 0.3
+  type_text "1234567890"; key Escape
+  xdotool mousemove "$CHECKX" "$CHECKY"; sleep 0.3; shot "$2-hover"; xdotool click 1; sleep 0.3
+  xdotool mousemove "$BOXX" "$BOXY"; sleep 0.3; xdotool click 1; sleep 0.3
+  type_text "First line"; key Return; type_text "second line"; key Escape
+  sleep 0.3; shot "$2"
+  key ctrl+s
+  out="$(dirname "$1")/$(basename "$1" .pdf) (filled).pdf"
+  wait_for 8 test -f "$out" || fail "$2: no filled copy"
+  name=$(basename "$2")
+  # On the line: the text sits on it (the line is 146 points down).
+  bb=$(python3 "$HERE/geometry.py" bbox "$out" Nils) || fail "$name: the name is not in the PDF"
+  python3 -c "import sys; y=float(sys.argv[4]); sys.exit(0 if 140 <= y <= 148.5 else 1)" $bb \
+    || fail "$name: the name is not on the line ($bb)"
+  # In the comb: one digit in each box.
+  digits=$(pdftotext "$out" - | tr -cd 0-9)
+  case "$digits" in *1234567890*) ;; *) fail "$name: the comb digits are '$digits'" ;; esac
+  bb=$(python3 "$HERE/geometry.py" bbox "$out" 1)
+  python3 -c "import sys; x=(float(sys.argv[1])+float(sys.argv[3]))/2; sys.exit(0 if 76 <= x <= 88 else 1)" $bb \
+    || fail "$name: the first digit is not in the first box ($bb)"
+  # The tick in the box (78, 266 from the top).
+  n=$(python3 "$HERE/geometry.py" ink "$out" 78 266 "$SB/ink")
+  [ "$n" -gt 6 ] || fail "$name: no tick in the box ($n dark pixels)"
+  pdftotext "$out" - | grep -q "second line" || fail "$name: the second line of the box"
+  if command -v qpdf >/dev/null; then qpdf --check "$out" >/dev/null || fail "qpdf: $out"; fi
+  stop
+}
+fill_flat "$D/flat.pdf" flat
+echo "flat form: typed on the line, in the comb, ticked, a box of text ok"
+# The same form scanned: the lines and boxes are found in the picture.
+pdftoppm -r 150 -singlefile "$D/flat.pdf" "$SB/scan"
+ffmpeg -loglevel error -y -i "$SB/scan.ppm" -q:v 3 "$SB/scan.jpg"
+python3 "$HERE/make-flat.py" "$D/scanned.pdf" --scan "$SB/scan.jpg"
+fill_flat "$D/scanned.pdf" scanned
+echo "scanned form: the same ok"
+# Made fillable: real fields where the lines and boxes are.
+start "$D/flat.pdf"
+sleep 1.5
+key e; sleep 0.5
+eval "$(python3 "$HERE/geometry.py" savebutton)"
+xdotool mousemove "$SAVEX" "$SAVEY"; sleep 0.3; shot fill-bar
+xdotool click 1; sleep 0.4; shot save-menu
+key Down; key Down; key Return
+wait_for 20 test -f "$D/flat (fillable).pdf" || fail "no fillable copy"
+sleep 1
+qpdf_fields="$D/flat (fillable).pdf"
+if command -v qpdf >/dev/null; then
+  qpdf --check "$D/flat (fillable).pdf" >/dev/null || fail "qpdf: fillable"
+  qpdf --qdf --object-streams=disable "$D/flat (fillable).pdf" "$SB/fillable-qdf.pdf"
+  qpdf_fields="$SB/fillable-qdf.pdf"
+fi
+python3 - "$qpdf_fields" <<'PYEOF' || fail "the fillable copy has not the fields"
+import re, sys
+b = open(sys.argv[1], 'rb').read()
+n = len(re.findall(rb"/FT\s*/Tx", b)); c = len(re.findall(rb"/FT\s*/Btn", b))
+assert n >= 3 and c >= 1, (n, c)
+assert b"(Namn)" in b and b"(Personnummer)" in b, "names from the labels"
+assert re.search(rb"/MaxLen\s+10", b), "the comb"
+PYEOF
+sleep 1; shot fillable
+echo "flat form made fillable ok"
 stop
 # --- PDF: highlight, a note, ink undone; the annotations panel --------------
 cp "$SB/original.pdf" "$D/notes.pdf"

@@ -30,6 +30,12 @@ pub enum Job {
     Thumb {
         path: PathBuf,
     },
+    /// Find the lines and boxes of a flat form's page (0-based).
+    Detect {
+        path: PathBuf,
+        page: usize,
+        gen: u64,
+    },
     /// Read the words of a PDF (to find and copy text).
     Words {
         path: PathBuf,
@@ -45,7 +51,7 @@ impl Job {
         match self {
             Job::Picture { preload: false, .. } | Job::Wallpaper { .. } => 0,
             Job::Page { .. } | Job::Words { .. } => 1,
-            Job::Model { .. } => 2,
+            Job::Model { .. } | Job::Detect { .. } => 2,
             Job::Thumb { .. } => 2,
             Job::Picture { preload: true, .. } => 3,
         }
@@ -58,6 +64,12 @@ pub enum Done {
     Model(PathBuf, u64, Result<crate::pdfmodel::Model, String>),
     Thumb(PathBuf, Option<image::RgbaImage>),
     Words(PathBuf, Result<crate::pdftext::Words, String>),
+    Detect(
+        PathBuf,
+        usize,
+        u64,
+        Result<Vec<crate::detect::Target>, String>,
+    ),
     Wallpaper(PathBuf, Result<(), String>),
 }
 
@@ -163,6 +175,12 @@ impl Jobs {
                             *gen,
                             crate::pdf::info(path)
                                 .and_then(|i| crate::pdfmodel::read(path, &i.pages)),
+                        ),
+                        Job::Detect { path, page, gen } => Done::Detect(
+                            path.clone(),
+                            *page,
+                            *gen,
+                            crate::detect::page(path, page + 1),
                         ),
                         Job::Thumb { path } => {
                             Done::Thumb(path.clone(), crate::files::thumbnail(path))

@@ -49,7 +49,7 @@ impl App {
         match r {
             Ok(()) => {
                 d.hist.push(len);
-                d.redo.clear();
+                d.clear_redo();
                 d.acts.push(PdfAct::Annot);
                 d.gen += 1;
                 match page {
@@ -261,11 +261,12 @@ impl App {
 
     /// Ctrl+Z on a PDF: the last stamp, annotation or redaction area.
     pub fn pdf_undo(&mut self) {
+        self.stop_edit(false);
         let Some(d) = self.pdf_doc_mut() else { return };
         match d.acts.pop() {
-            Some(PdfAct::Stamp) => {
-                d.stamps.pop();
-                d.sel = None;
+            Some(PdfAct::Fill) => {
+                self.undo_fill();
+                return;
             }
             Some(PdfAct::Redact) => {
                 d.redactions.pop();
@@ -277,6 +278,7 @@ impl App {
                 };
                 let cut = (len as usize).min(all.len());
                 d.redo.push(all[cut..].to_vec());
+                d.redo_acts.push(PdfAct::Annot);
                 if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&d.src) {
                     let _ = f.set_len(len);
                 }
@@ -293,7 +295,19 @@ impl App {
     }
 
     pub fn pdf_redo(&mut self) {
+        self.stop_edit(false);
         let Some(d) = self.pdf_doc_mut() else { return };
+        match d.redo_acts.pop() {
+            Some(PdfAct::Fill) => {
+                self.redo_fill();
+                return;
+            }
+            Some(PdfAct::Annot) => {}
+            _ => {
+                self.flash("Nothing to redo", false);
+                return;
+            }
+        }
         let Some(tail) = d.redo.pop() else {
             self.flash("Nothing to redo", false);
             return;
@@ -613,14 +627,10 @@ impl App {
             self.flash(m, false);
             return false;
         }
-        let suffix = if !d.stamps.is_empty() {
-            "signed"
-        } else if d.fields_changed() {
-            "filled"
-        } else {
-            "annotated"
-        };
-        let to = pdf::copy_path(&d.path, suffix);
+        if !d.stamps.is_empty() || d.fields_changed() {
+            return self.save_filled(false);
+        }
+        let to = pdf::copy_path(&d.path, "annotated");
         let r = write_copy(d, &to);
         match r {
             Ok(()) => {

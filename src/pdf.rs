@@ -208,17 +208,166 @@ pub fn render(path: &Path, n: usize, dpi: u32) -> Result<Raster, String> {
 
 // ------------------------------------------------------------ stamps
 
+/// A mark ticked with one click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Check,
+    Cross,
+    Dot,
+}
+
+impl Mark {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Mark::Check => "✓",
+            Mark::Cross => "✗",
+            Mark::Dot => "●",
+        }
+    }
+
+    /// The mark in a unit square (y up, as PDF draws): lines to stroke,
+    /// or for the dot its centre and radius.
+    pub fn strokes(self) -> Vec<Vec<(f64, f64)>> {
+        match self {
+            Mark::Check => vec![vec![(0.14, 0.52), (0.4, 0.22), (0.88, 0.86)]],
+            Mark::Cross => vec![
+                vec![(0.18, 0.18), (0.82, 0.82)],
+                vec![(0.18, 0.82), (0.82, 0.18)],
+            ],
+            Mark::Dot => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    pub fn label(self) -> &'static str {
+        match self {
+            Align::Left => "left",
+            Align::Center => "centre",
+            Align::Right => "right",
+        }
+    }
+    /// Where a line `lw` wide starts in a box `bw` wide (with `pad`).
+    pub fn x(self, lw: f64, bw: f64, pad: f64) -> f64 {
+        match self {
+            Align::Left => pad,
+            Align::Center => (bw - lw) / 2.0,
+            Align::Right => bw - pad - lw,
+        }
+    }
+}
+
+/// What a picture stamp is: the signature, the initials, or a picture
+/// from a file (a photo, a logo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Signature,
+    Initials,
+    Image,
+}
+
+/// Text typed on a page: one or more lines, or one character a cell in a
+/// row of boxes (`cells`, relative to the stamp's corner).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBox {
+    pub text: String,
+    pub size: f64,
+    pub face: crate::fonts::Face,
+    pub align: Align,
+    pub cells: Vec<[f64; 4]>,
+    /// A date: which format (DATE_FORMATS).
+    pub date: Option<usize>,
+}
+
+impl TextBox {
+    pub fn new(text: &str, size: f64, face: crate::fonts::Face, align: Align) -> TextBox {
+        TextBox {
+            text: text.to_string(),
+            size,
+            face,
+            align,
+            cells: Vec::new(),
+            date: None,
+        }
+    }
+
+    pub fn lines(&self) -> Vec<&str> {
+        self.text.split('\n').collect()
+    }
+
+    /// The width of `s` in this box's font.
+    pub fn width_of(&self, s: &str) -> f64 {
+        text_width(self.face, s, self.size)
+    }
+
+    /// The size of the box: its widest line by its lines, or its cells.
+    pub fn measure(&self) -> (f64, f64) {
+        if !self.cells.is_empty() {
+            let c = self.cells.last().copied().unwrap_or([0.0; 4]);
+            let n = self.text.chars().count().max(self.cells.len());
+            let cw = c[2] - c[0];
+            let extra = (n - self.cells.len()) as f64 * cw;
+            let h = self.cells.iter().fold(0.0f64, |a, c| a.max(c[3]));
+            return (c[2] + extra, h);
+        }
+        let lines = self.lines();
+        let w = lines
+            .iter()
+            .map(|l| self.width_of(l))
+            .fold(0.0f64, f64::max)
+            .max(self.size * 0.3);
+        (w, lines.len() as f64 * self.size * TEXT_HEIGHT)
+    }
+
+    /// Where each character goes in a comb: (x of its left side, baseline),
+    /// relative to the stamp's corner.
+    pub fn comb_places(&self) -> Vec<(char, f64, f64)> {
+        let mut out = Vec::new();
+        let last = self.cells.last().copied().unwrap_or([0.0; 4]);
+        for (i, c) in self.text.chars().enumerate() {
+            let cell = self.cells.get(i).copied().unwrap_or_else(|| {
+                let k = (i + 1 - self.cells.len()) as f64 * (last[2] - last[0]);
+                [last[0] + k, last[1], last[2] + k, last[3]]
+            });
+            let cw = text_width(self.face, &c.to_string(), self.size);
+            let x = (cell[0] + cell[2]) / 2.0 - cw / 2.0;
+            let base = (cell[1] + cell[3]) / 2.0 + self.size * 0.35;
+            out.push((c, x, base));
+        }
+        out
+    }
+}
+
+/// The width of `s` at `size` points in `face` (Helvetica's measures when
+/// the font is not installed).
+pub fn text_width(face: crate::fonts::Face, s: &str, size: f64) -> f64 {
+    match crate::fonts::get(face).or_else(|| crate::fonts::get(crate::fonts::Face::Sans)) {
+        Some(f) => f.width(s, size),
+        None => helvetica_width(s, size),
+    }
+}
+
 /// Something put on a page, in points on the page as shown.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    /// A picture with transparency (a signature): straight RGBA.
+    /// A picture: the signature, the initials (transparent around the
+    /// ink) or a picture from a file.
     Picture {
         w: u32,
         h: u32,
         rgba: std::sync::Arc<Vec<u8>>,
+        role: Role,
     },
-    /// One line of text in Helvetica (Latin-1), `size` points.
-    Text { text: String, size: f64 },
+    Text(TextBox),
+    Mark(Mark),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,12 +379,28 @@ pub struct Stamp {
     pub w: f64,
     pub h: f64,
     pub kind: Kind,
-    /// Ink for text: RGB 0..=1.
+    /// Ink for text and marks: RGB 0..=1.
     pub color: [f64; 3],
 }
 
-/// Where Helvetica's baseline sits in a text stamp of `size` points, and
-/// how tall the stamp is.
+impl Stamp {
+    /// Fit the box to its text again, keeping the side it is aligned to.
+    pub fn refit(&mut self) {
+        if let Kind::Text(t) = &self.kind {
+            let (w, h) = t.measure();
+            match t.align {
+                Align::Center if t.cells.is_empty() => self.u += (self.w - w) / 2.0,
+                Align::Right if t.cells.is_empty() => self.u += self.w - w,
+                _ => {}
+            }
+            self.w = w;
+            self.h = h;
+        }
+    }
+}
+
+/// Where the baseline sits in a line of text of `size` points, and how
+/// tall a line is.
 pub const TEXT_BASELINE: f64 = 0.92;
 pub const TEXT_HEIGHT: f64 = 1.2;
 
@@ -298,7 +463,7 @@ pub fn winansi(text: &str) -> Vec<u8> {
     out
 }
 
-fn num(x: f64) -> String {
+pub fn num(x: f64) -> String {
     let s = format!("{x:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" || s.is_empty() {
@@ -308,10 +473,43 @@ fn num(x: f64) -> String {
     }
 }
 
+/// How text is written in a content stream: with an embedded font (glyph
+/// ids, any letter it has) or with the standard Helvetica (Latin-1).
+pub enum Ink<'a> {
+    Embedded(
+        &'a mut crate::fonts::Embed,
+        &'a std::collections::HashMap<crate::fonts::Face, lopdf::ObjectId>,
+    ),
+    Helvetica,
+}
+
+impl Ink<'_> {
+    /// The font's resource name and the string operand for `s`.
+    pub fn show(&mut self, face: crate::fonts::Face, s: &str) -> (String, Vec<u8>) {
+        match self {
+            Ink::Embedded(e, ids) => match ids
+                .get(&face)
+                .or_else(|| ids.get(&crate::fonts::Face::Sans))
+            {
+                Some(id) => (e.name(*id), e.encode(*id, s).into_bytes()),
+                None => helv(s),
+            },
+            Ink::Helvetica => helv(s),
+        }
+    }
+}
+
+fn helv(s: &str) -> (String, Vec<u8>) {
+    let mut b = vec![b'('];
+    b.extend_from_slice(&winansi(s));
+    b.push(b')');
+    ("NevF1".into(), b)
+}
+
 /// The content stream that draws the stamps of one page, after the old
 /// content (which ran inside `q`, closed here with `Q`). `names` gives each
 /// picture stamp's resource name, in order.
-pub fn page_content(page: &Page, stamps: &[&Stamp], names: &[String], font: &str) -> Vec<u8> {
+pub fn page_content(page: &Page, stamps: &[&Stamp], names: &[String], ink: &mut Ink) -> Vec<u8> {
     let mut out: Vec<u8> = b"Q\n".to_vec();
     let mut pi = 0;
     for st in stamps {
@@ -333,33 +531,131 @@ pub fn page_content(page: &Page, stamps: &[&Stamp], names: &[String], font: &str
                 );
                 pi += 1;
             }
-            Kind::Text { text, size } => {
-                // Text space: one unit per point, x along the shown line.
-                let m = page.matrix(st.u, st.v, 1.0, 1.0);
-                let base = page.to_pdf(st.u, st.v + size * TEXT_BASELINE);
+            Kind::Mark(mark) => {
+                let m = page.matrix(st.u, st.v, st.w, st.h);
+                let c = st.color;
                 out.extend_from_slice(
                     format!(
-                        "q BT {} {} {} rg /{} {} Tf {} {} {} {} {} {} Tm (",
-                        num(st.color[0]),
-                        num(st.color[1]),
-                        num(st.color[2]),
-                        font,
-                        num(*size),
+                        "q {} {} {} {} {} {} cm {} {} {} RG {} {} {} rg 0.13 w 1 J 1 j ",
                         num(m[0]),
                         num(m[1]),
                         num(m[2]),
                         num(m[3]),
-                        num(base.0),
-                        num(base.1)
+                        num(m[4]),
+                        num(m[5]),
+                        num(c[0]),
+                        num(c[1]),
+                        num(c[2]),
+                        num(c[0]),
+                        num(c[1]),
+                        num(c[2]),
                     )
                     .as_bytes(),
                 );
-                out.extend_from_slice(&winansi(text));
-                out.extend_from_slice(b") Tj ET Q\n");
+                if *mark == Mark::Dot {
+                    // A circle of four curves, radius 0.3 about the centre.
+                    let (r, k) = (0.3, 0.3 * 0.5523);
+                    out.extend_from_slice(
+                        format!(
+                            "0.5 {} m {} {} {} {} {} 0.5 c {} {} {} {} 0.5 {} c {} {} {} {} {} 0.5 c {} {} {} {} 0.5 {} c f ",
+                            num(0.5 + r),
+                            num(0.5 + k), num(0.5 + r), num(0.5 + r), num(0.5 + k), num(0.5 + r),
+                            num(0.5 + r), num(0.5 - k), num(0.5 + k), num(0.5 - r), num(0.5 - r),
+                            num(0.5 - k), num(0.5 - r), num(0.5 - r), num(0.5 - k), num(0.5 - r),
+                            num(0.5 - r), num(0.5 + k), num(0.5 - k), num(0.5 + r), num(0.5 + r),
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    for line in mark.strokes() {
+                        for (i, p) in line.iter().enumerate() {
+                            let op = if i == 0 { "m" } else { "l" };
+                            out.extend_from_slice(
+                                format!("{} {} {op} ", num(p.0), num(p.1)).as_bytes(),
+                            );
+                        }
+                        out.extend_from_slice(b"S ");
+                    }
+                }
+                out.extend_from_slice(b"Q\n");
+            }
+            Kind::Text(t) => {
+                // Text space: one unit per point, x along the shown line.
+                let m = page.matrix(st.u, st.v, 1.0, 1.0);
+                let mut put = |out: &mut Vec<u8>, s: &str, x: f64, base: f64| {
+                    if s.is_empty() {
+                        return;
+                    }
+                    let (font, operand) = ink.show(t.face, s);
+                    let at = page.to_pdf(st.u + x, st.v + base);
+                    out.extend_from_slice(
+                        format!(
+                            "q BT {} {} {} rg /{} {} Tf {} {} {} {} {} {} Tm ",
+                            num(st.color[0]),
+                            num(st.color[1]),
+                            num(st.color[2]),
+                            font,
+                            num(t.size),
+                            num(m[0]),
+                            num(m[1]),
+                            num(m[2]),
+                            num(m[3]),
+                            num(at.0),
+                            num(at.1)
+                        )
+                        .as_bytes(),
+                    );
+                    out.extend_from_slice(&operand);
+                    out.extend_from_slice(b" Tj ET Q\n");
+                };
+                if t.cells.is_empty() {
+                    for (k, line) in t.lines().iter().enumerate() {
+                        let x = t.align.x(t.width_of(line), st.w, 0.0);
+                        let base = t.size * (TEXT_BASELINE + k as f64 * TEXT_HEIGHT);
+                        put(&mut out, line, x, base);
+                    }
+                } else {
+                    for (c, x, base) in t.comb_places() {
+                        put(&mut out, &c.to_string(), x, base);
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Where a filled-in copy goes: `name (filled).pdf`, then
+/// `name (filled 2).pdf` and so on, never over an existing file.
+pub fn named_copy(original: &Path, label: &str) -> PathBuf {
+    let dir = original.parent().unwrap_or(Path::new("."));
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".into());
+    // A filled copy filled again: "name (filled 2)", not "name (filled) (filled)".
+    let stem = match stem.rsplit_once(" (") {
+        Some((base, tail))
+            if tail.ends_with(')')
+                && (tail.starts_with("filled") || tail.starts_with("fillable")) =>
+        {
+            base.to_string()
+        }
+        _ => stem,
+    };
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("{stem} ({label}).pdf")
+        } else {
+            format!("{stem} ({label} {n}).pdf")
+        };
+        let p = dir.join(name);
+        if !p.exists() {
+            return p;
+        }
+        n += 1;
+    }
 }
 
 /// Where a signed or filled-in copy goes: `name-signed.pdf`, then
@@ -450,20 +746,120 @@ pub fn write_stamps(
     stamps: &[Stamp],
     fields: &[crate::forms::Field],
 ) -> Result<(), String> {
+    write_fill(src, dst, pages, stamps, fields, false)
+}
+
+/// A picture as image objects: a photo (no transparency) as JPEG, a
+/// signature as deflated RGB with its alpha as a soft mask.
+fn image_objects(
+    doc: &mut lopdf::Document,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    photo: bool,
+) -> lopdf::ObjectId {
     use lopdf::{dictionary, Object, Stream};
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    let mut alpha = Vec::with_capacity((w * h) as usize);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+        alpha.push(px[3]);
+    }
+    let opaque = alpha.iter().all(|a| *a == 255);
+    if photo && opaque {
+        let mut jpg = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 88);
+        if enc
+            .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .is_ok()
+        {
+            return doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => w as i64,
+                    "Height" => h as i64,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                    "Filter" => "DCTDecode",
+                },
+                jpg,
+            ));
+        }
+    }
+    let mut d = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => w as i64,
+        "Height" => h as i64,
+        "ColorSpace" => "DeviceRGB",
+        "BitsPerComponent" => 8,
+        "Filter" => "FlateDecode",
+    };
+    if !opaque {
+        let smask = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => w as i64,
+                "Height" => h as i64,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            },
+            deflate(&alpha),
+        ));
+        d.set("SMask", Object::Reference(smask));
+    }
+    doc.add_object(Stream::new(d, deflate(&rgb)))
+}
+
+use image::ImageEncoder;
+
+/// Write `stamps` and the changed form `fields` into a copy of `src` at
+/// `dst` (an incremental update). `flatten` then draws every form field
+/// into its page and removes the form, so the copy cannot be changed in a
+/// viewer (a full rewrite, not an update).
+pub fn write_fill(
+    src: &Path,
+    dst: &Path,
+    pages: &[Page],
+    stamps: &[Stamp],
+    fields: &[crate::forms::Field],
+    flatten: bool,
+) -> Result<(), String> {
+    use crate::fonts::{Embed, Face};
+    use lopdf::{dictionary, Object, Stream};
+    use std::collections::HashMap;
     let mut doc =
         lopdf::IncrementalDocument::load(src).map_err(|e| format!("cannot read the PDF: {e}"))?;
     if doc.get_prev_documents().is_encrypted() {
         return Err("the PDF is encrypted; it cannot be changed here".into());
     }
     let page_ids = doc.get_prev_documents().get_pages();
-    let font_id = doc.new_document.add_object(dictionary! {
+    let mut embed = Embed::default();
+    let mut ids: HashMap<Face, lopdf::ObjectId> = HashMap::new();
+    let mut faces: Vec<Face> = stamps
+        .iter()
+        .filter_map(|s| match &s.kind {
+            Kind::Text(t) => Some(t.face),
+            _ => None,
+        })
+        .collect();
+    faces.extend(fields.iter().filter(|f| f.changed).map(|f| f.face));
+    for f in faces {
+        if let std::collections::hash_map::Entry::Vacant(e) = ids.entry(f) {
+            if let Some(id) = embed.font(&mut doc.new_document, f) {
+                e.insert(id);
+            }
+        }
+    }
+    let helv_id = doc.new_document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
         "BaseFont" => "Helvetica",
         "Encoding" => "WinAnsiEncoding",
     });
-    let font_name = "NevF1".to_string();
     let mut serial = 0;
     for (index, page) in pages.iter().enumerate() {
         let mine: Vec<&Stamp> = stamps.iter().filter(|s| s.page == index).collect();
@@ -475,55 +871,51 @@ pub fn write_stamps(
         };
         let mut names = Vec::new();
         for st in &mine {
-            if let Kind::Picture { w, h, rgba } = &st.kind {
-                let mut rgb = Vec::with_capacity((*w * *h * 3) as usize);
-                let mut alpha = Vec::with_capacity((*w * *h) as usize);
-                for px in rgba.chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                    alpha.push(px[3]);
-                }
-                let smask = doc.new_document.add_object(Stream::new(
-                    dictionary! {
-                        "Type" => "XObject",
-                        "Subtype" => "Image",
-                        "Width" => *w as i64,
-                        "Height" => *h as i64,
-                        "ColorSpace" => "DeviceGray",
-                        "BitsPerComponent" => 8,
-                        "Filter" => "FlateDecode",
-                    },
-                    deflate(&alpha),
-                ));
-                let image = doc.new_document.add_object(Stream::new(
-                    dictionary! {
-                        "Type" => "XObject",
-                        "Subtype" => "Image",
-                        "Width" => *w as i64,
-                        "Height" => *h as i64,
-                        "ColorSpace" => "DeviceRGB",
-                        "BitsPerComponent" => 8,
-                        "Filter" => "FlateDecode",
-                        "SMask" => Object::Reference(smask),
-                    },
-                    deflate(&rgb),
-                ));
+            if let Kind::Picture { w, h, rgba, role } = &st.kind {
+                let image =
+                    image_objects(&mut doc.new_document, *w, *h, rgba, *role == Role::Image);
                 serial += 1;
                 let name = format!("NevIm{serial}");
                 add_resource(&mut doc, page_id, b"XObject", &name, image)?;
                 names.push(name);
             }
         }
-        if mine.iter().any(|s| matches!(s.kind, Kind::Text { .. })) {
-            add_resource(&mut doc, page_id, b"Font", &font_name, font_id)?;
+        let texts: Vec<Face> = mine
+            .iter()
+            .filter_map(|s| match &s.kind {
+                Kind::Text(t) => Some(t.face),
+                _ => None,
+            })
+            .collect();
+        if !texts.is_empty() {
+            add_resource(&mut doc, page_id, b"Font", "NevF1", helv_id)?;
+            let mut done = Vec::new();
+            for f in texts {
+                let id = ids.get(&f).or_else(|| ids.get(&Face::Sans)).copied();
+                if let Some(id) = id {
+                    if !done.contains(&id) {
+                        add_resource(&mut doc, page_id, b"Font", &embed.name(id), id)?;
+                        done.push(id);
+                    }
+                }
+            }
         }
         // The old content runs inside q ... Q, so a state it leaves behind
         // (a matrix, a colour) does not move or colour the stamps.
         let before = doc
             .new_document
             .add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+        let content = {
+            let mut ink = if ids.is_empty() {
+                Ink::Helvetica
+            } else {
+                Ink::Embedded(&mut embed, &ids)
+            };
+            page_content(page, &mine, &names, &mut ink)
+        };
         let after = doc.new_document.add_object(Stream::new(
             dictionary! { "Filter" => "FlateDecode" },
-            deflate(&page_content(page, &mine, &names, &font_name)),
+            deflate(&content),
         ));
         doc.opt_clone_object_to_new_document(page_id)
             .map_err(|e| e.to_string())?;
@@ -542,12 +934,77 @@ pub fn write_stamps(
         contents.push(Object::Reference(after));
         page_dict.set("Contents", Object::Array(contents));
     }
-    crate::forms::write(&mut doc, fields, font_id)?;
+    {
+        let mut ink = if ids.is_empty() {
+            Ink::Helvetica
+        } else {
+            Ink::Embedded(&mut embed, &ids)
+        };
+        crate::forms::write(&mut doc, fields, &mut ink, helv_id)?;
+    }
+    embed.finish(&mut doc.new_document)?;
     let tmp = dst.with_extension("pdf.part");
     doc.save(&tmp)
         .map_err(|e| format!("cannot write the copy: {e}"))?;
+    if flatten {
+        let r = lopdf::Document::load(&tmp)
+            .map_err(|e| e.to_string())
+            .and_then(|mut d| {
+                crate::forms::flatten(&mut d)?;
+                d.save(&tmp).map(|_| ()).map_err(|e| e.to_string())
+            });
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot lock the form: {e}"));
+        }
+    }
     std::fs::rename(&tmp, dst).map_err(|e| format!("cannot write the copy: {e}"))?;
     Ok(())
+}
+
+/// Draw page `n` (1-based) grey at `dpi`: (width, height, a byte a pixel).
+pub fn render_gray(path: &Path, n: usize, dpi: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let out = Command::new("pdftoppm")
+        .args([
+            "-gray",
+            "-r",
+            &dpi.to_string(),
+            "-f",
+            &n.to_string(),
+            "-l",
+            &n.to_string(),
+            "-singlefile",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("pdftoppm: {e} (install poppler)"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().next().unwrap_or("pdftoppm failed").to_string());
+    }
+    parse_pgm(&out.stdout).ok_or_else(|| "pdftoppm gave no picture".to_string())
+}
+
+pub fn parse_pgm(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 && i < data.len() {
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < data.len() && !data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields.push(std::str::from_utf8(&data[start..i]).ok()?.to_string());
+    }
+    if fields.len() < 4 || fields[0] != "P5" || fields[3] != "255" {
+        return None;
+    }
+    let (w, h): (u32, u32) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+    let body = data.get(i + 1..)?;
+    let need = (w as usize) * (h as usize);
+    (body.len() >= need).then(|| (w, h, body[..need].to_vec()))
 }
 
 #[cfg(test)]
@@ -637,6 +1094,28 @@ mod tests {
     }
 
     #[test]
+    fn filled_copies_do_not_stack_their_labels() {
+        let dir = std::env::temp_dir().join(format!("nev-named-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("apply.pdf");
+        assert_eq!(named_copy(&a, "filled"), dir.join("apply (filled).pdf"));
+        std::fs::write(dir.join("apply (filled).pdf"), b"x").unwrap();
+        assert_eq!(named_copy(&a, "filled"), dir.join("apply (filled 2).pdf"));
+        let f = dir.join("apply (filled).pdf");
+        assert_eq!(
+            named_copy(&f, "filled, locked"),
+            dir.join("apply (filled, locked).pdf")
+        );
+        assert_eq!(named_copy(&f, "filled"), dir.join("apply (filled 2).pdf"));
+        let other = dir.join("report (draft).pdf");
+        assert_eq!(
+            named_copy(&other, "filled"),
+            dir.join("report (draft) (filled).pdf")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn copies_never_overwrite() {
         let dir = std::env::temp_dir().join(format!("nev-copy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -695,6 +1174,7 @@ mod tests {
                     w: 2,
                     h: 1,
                     rgba: std::sync::Arc::new(vec![0, 0, 0, 255, 0, 0, 0, 0]),
+                    role: Role::Signature,
                 },
                 color: [0.0; 3],
             },
@@ -704,15 +1184,72 @@ mod tests {
                 v: 80.0,
                 w: 60.0,
                 h: 14.4,
-                kind: Kind::Text {
-                    text: "Göteborg 2026-11-24".into(),
-                    size: 12.0,
-                },
+                kind: Kind::Text(TextBox::new(
+                    "Göteborg 2026-11-24",
+                    12.0,
+                    crate::fonts::Face::Sans,
+                    Align::Left,
+                )),
                 color: [0.0, 0.0, 0.0],
             },
+            Stamp {
+                page: 0,
+                u: 20.0,
+                v: 120.0,
+                w: 12.0,
+                h: 12.0,
+                kind: Kind::Mark(Mark::Check),
+                color: [0.0, 0.0, 0.0],
+            },
+            {
+                // Four boxes of a comb, a digit in each.
+                let mut t = TextBox::new("4711", 12.0, crate::fonts::Face::Sans, Align::Left);
+                t.cells = (0..4)
+                    .map(|i| [i as f64 * 20.0, 0.0, i as f64 * 20.0 + 20.0, 20.0])
+                    .collect();
+                let mut st = Stamp {
+                    page: 0,
+                    u: 20.0,
+                    v: 150.0,
+                    w: 1.0,
+                    h: 1.0,
+                    kind: Kind::Text(t),
+                    color: [0.0, 0.0, 0.0],
+                };
+                st.refit();
+                st
+            },
         ];
+        if let Kind::Text(t) = &stamps[3].kind {
+            let places = t.comb_places();
+            assert_eq!(places.len(), 4);
+            // Each digit in the middle of its box.
+            for (i, (_, x, _)) in places.iter().enumerate() {
+                let w = t.width_of(&t.text[i..i + 1]);
+                assert!((x + w / 2.0 - (i as f64 * 20.0 + 10.0)).abs() < 0.01);
+            }
+        }
         let dst = dir.join("out.pdf");
         write_stamps(&src, &dst, &pages, &stamps, &[]).unwrap();
+        if crate::fonts::get(crate::fonts::Face::Sans).is_some() {
+            if let Ok(o) = std::process::Command::new("pdftotext")
+                .arg(&dst)
+                .arg("-")
+                .output()
+            {
+                let t = String::from_utf8_lossy(&o.stdout);
+                assert!(t.contains("Göteborg 2026-11-24"), "{t}");
+                let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+                assert!(digits.ends_with("4711"), "{t}");
+            }
+        }
+        if let Ok(o) = std::process::Command::new("qpdf")
+            .arg("--check")
+            .arg(&dst)
+            .output()
+        {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
         let written = std::fs::read(&dst).unwrap();
         // The original bytes are kept as they were, the update follows.
         assert!(written.len() > original.len());
@@ -722,7 +1259,7 @@ mod tests {
         let text = back.get_page_content(page);
         let text = String::from_utf8_lossy(&text);
         assert!(text.contains("/NevIm1 Do"), "{text}");
-        assert!(text.contains("/NevF1 12 Tf"), "{text}");
+        assert!(text.contains(" 12 Tf"), "{text}");
         assert!(text.contains("0 0 1 rg 10 10 50 50 re f"), "{text}");
         let (res, _) = back.get_page_resources(page).unwrap();
         let res = res.unwrap();

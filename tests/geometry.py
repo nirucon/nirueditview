@@ -93,6 +93,41 @@ elif cmd == "title":
     # "Test form" on page 1: 72..173 across, 55..77 down, of 595 x 842.
     l, t, w, h = page_box(sys.argv[2], 1)
     print("TX0=%d TX1=%d TY=%d" % (l + 0.115 * w, l + 0.30 * w, t + 0.078 * h))
+elif cmd == "flat":
+    # The flat form (make-flat.py): where to click, in PDF points from the
+    # bottom left of its A4 page.
+    l, t, w, h = page_box(sys.argv[2], 1)
+    def at(x, y):
+        return l + x / 595 * w, t + (842 - y) / 842 * h
+    pts = {"LINE": at(250, 700), "COMB": at(82, 621), "CHECK": at(78, 576), "BOX": at(120, 500)}
+    print(" ".join("%sX=%d %sY=%d" % (k, v[0], k, v[1]) for k, v in pts.items()))
+elif cmd == "savebutton":
+    # The fill bar's last button ("Save…"), at the right under the top bar.
+    print("SAVEX=%d SAVEY=%d" % (WIN_W - 36, 41))
+elif cmd == "bbox":
+    # The box of the first word containing TEXT: xMin yMin xMax yMax, in
+    # points from the top left.
+    import re
+    out = subprocess.run(["pdftotext", "-bbox", sys.argv[2], "-"], capture_output=True, text=True).stdout
+    for m in re.finditer(r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>', out):
+        if sys.argv[3] in m.group(5):
+            print("%s %s %s %s" % m.group(1, 2, 3, 4))
+            sys.exit(0)
+    sys.exit(1)
+elif cmd == "ink":
+    # Dark pixels in a small square around (x, y) points from the top left
+    # of page 1, rendered at 72 dpi: how many.
+    pdf, x, y = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+    tmp = sys.argv[5]
+    subprocess.run(["pdftoppm", "-r", "72", "-f", "1", "-l", "1", "-singlefile", pdf, tmp], check=True)
+    w, h, px = ppm(tmp + ".ppm")
+    n = 0
+    for yy in range(int(y) - 4, int(y) + 5):
+        for xx in range(int(x) - 4, int(x) + 5):
+            k = (yy * w + xx) * 3
+            if px[k] + px[k + 1] + px[k + 2] < 300:
+                n += 1
+    print(n)
 elif cmd == "check":
     orig, signed, tmp = sys.argv[2:5]
     r1 = (float(sys.argv[5]), float(sys.argv[6]))

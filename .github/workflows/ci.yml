@@ -15,7 +15,7 @@ jobs:
       - name: Install X11, Poppler and test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool xclip ffmpeg poppler-utils fonts-liberation fonts-dejavu-core python3 tesseract-ocr tesseract-ocr-swe tesseract-ocr-eng libheif-examples imagemagick
+          sudo apt-get install -y xvfb x11-utils xdotool xclip ffmpeg poppler-utils qpdf fonts-liberation fonts-dejavu-core python3 tesseract-ocr tesseract-ocr-swe tesseract-ocr-eng libheif-examples imagemagick
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked -- --test-threads=1

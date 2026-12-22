@@ -63,6 +63,13 @@ pub enum Act {
     Date,
     Cross,
     Form,
+    Initials,
+    Details,
+    FillDetails,
+    EveryPage,
+    Picture,
+    Style,
+    SaveLocked,
     Pages,
     Highlight,
     Underline,
@@ -171,13 +178,52 @@ pub fn keymap(pdf: bool) -> Keymap<Act> {
             "Cut the crop frame; open from the gallery",
         );
     if pdf {
-        m.section("PDF")
+        m.section("Fill in and sign")
+            .bind(
+                "e",
+                Act::Form,
+                "The fill bar: click a field or anywhere on the page and type",
+            )
+            .bind("t", Act::PdfText, "Type on the page: click where it goes")
+            .bind(
+                "x",
+                Act::Cross,
+                "Marks: X again for ✓ ✗ ●, click a box to tick it",
+            )
+            .bind(
+                "d",
+                Act::Date,
+                "Today's date (D on a date: the next format)",
+            )
             .bind("s", Act::Sign, "Put your signature")
-            .bind("Shift+S", Act::NewSign, "Put a new signature")
-            .bind("t", Act::PdfText, "Put text on the page")
-            .bind("d", Act::Date, "Put today's date")
-            .bind("x", Act::Cross, "Put a cross")
-            .bind("e", Act::Form, "Fill in the form: click or Tab, Enter")
+            .bind("Shift+S", Act::NewSign, "Draw a new signature")
+            .bind(
+                "Shift+I",
+                Act::Initials,
+                "Put your initials (drawn the first time)",
+            )
+            .bind(
+                "Ctrl+E",
+                Act::EveryPage,
+                "Put the stamp chosen on every page",
+            )
+            .bind("Shift+P", Act::Picture, "Put a picture (photo, logo, ID)")
+            .bind(
+                "Ctrl+D",
+                Act::Details,
+                "My details: put one in, or change them",
+            )
+            .bind(
+                "Ctrl+Shift+D",
+                Act::FillDetails,
+                "Fill every field that asks for my details",
+            )
+            .bind(
+                "Shift+T",
+                Act::Style,
+                "Text style: font, size, colour, alignment",
+            )
+            .section("PDF")
             .bind(
                 "p",
                 Act::Pages,
@@ -224,9 +270,14 @@ pub fn keymap(pdf: bool) -> Keymap<Act> {
             .bind("Ctrl+Z", Act::Undo, "Undo")
             .bind("Ctrl+Y, Ctrl+Shift+Z", Act::Redo, "Redo")
             .bind(
-                "Ctrl+S, ~Ctrl+Shift+S",
+                "Ctrl+S",
                 Act::SaveCopy,
-                "Save a copy (signed, filled, annotated or redacted)",
+                "Save a copy: \"name (filled).pdf\", annotated or redacted",
+            )
+            .bind(
+                "Ctrl+Shift+S",
+                Act::SaveLocked,
+                "Save the filled form locked (flattened)",
             )
     } else {
         m.bind("Shift+W", Act::Wallpaper, "Make the picture the wallpaper")
@@ -319,7 +370,12 @@ pub fn mouse_help(pdf: bool) -> &'static [(&'static str, &'static str)] {
             ("Shift+drag", "choose text; Ctrl+C copies it"),
             ("Click a link", "follow it (web links open in the browser)"),
             ("Click a note", "change its text"),
-            ("Double click", "full screen"),
+            ("Click a field", "type in it (fill bar on: E)"),
+            (
+                "Click the page",
+                "with the fill bar: type there, snapped to a line or box",
+            ),
+            ("Double click", "full screen (not while filling)"),
         ]
     } else {
         &[
@@ -413,7 +469,11 @@ mod tests {
         assert_eq!(lookup(&pic, &k(0x57, false, true)), Some(Act::Wallpaper));
         assert_eq!(lookup(&pdf, &k(0x77, false, false)), Some(Act::FitWidth));
         assert_eq!(lookup(&pic, &k(0x53, true, true)), Some(Act::Overwrite));
-        assert_eq!(lookup(&pdf, &k(0x53, true, true)), Some(Act::SaveCopy));
+        assert_eq!(lookup(&pdf, &k(0x53, true, true)), Some(Act::SaveLocked));
+        assert_eq!(lookup(&pdf, &k(0x73, true, false)), Some(Act::SaveCopy));
+        assert_eq!(lookup(&pdf, &k(0x49, false, true)), Some(Act::Initials));
+        assert_eq!(lookup(&pdf, &k(0x64, true, false)), Some(Act::Details));
+        assert_eq!(lookup(&pdf, &k(0x65, true, false)), Some(Act::EveryPage));
         assert_eq!(lookup(&pic, &k(0x5a, true, true)), Some(Act::Redo));
         assert_eq!(lookup(&pic, &k(0x79, true, false)), Some(Act::Redo));
         // Keys that are not letters keep working with Ctrl or Shift.
